@@ -1,0 +1,5 @@
+{
+  "name": "AetherForge MTG Engine",
+  "description": "Modular, zero-hand-coding Magic: The Gathering tabletop and Arena-style rules engine with dynamic Oracle text parsing, auto-tapping mana, stack resolution, AI opponent, and full sandbox controls.",
+  "requestFramePermissions": []
+}

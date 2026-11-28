@@ -1,13 +1,56 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>MTG AI</title>
+    <meta name="theme-color" content="#0d1017" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="AetherForge" />
+    <title>AetherForge MTG Engine</title>
+    <meta
+      name="description"
+      content="Modular, zero-hand-coding Magic: The Gathering tabletop and Arena-style rules engine with dynamic Oracle text parsing, auto-tapping mana, stack resolution, AI opponent, and full sandbox controls."
+    />
+    <meta property="og:title" content="AetherForge MTG Engine" />
+    <meta
+      property="og:description"
+      content="Modular, zero-hand-coding Magic: The Gathering tabletop and Arena-style rules engine with dynamic Oracle text parsing, auto-tapping mana, stack resolution, AI opponent, and full sandbox controls."
+    />
+    <link rel="stylesheet" href="/src/index.css" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
+    />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
   </head>
-  <body>
-    <div id="root"></div>
+  <body class="bg-[#0d1017] text-slate-100 antialiased selection:bg-amber-500/30 selection:text-amber-100 overflow-hidden">
+    <div id="root">
+      <div class="min-h-[100dvh] flex flex-col items-center justify-center bg-[#0d1017] text-slate-100 gap-3.5 p-6 text-center">
+        <svg width="48" height="48" viewBox="0 0 56 56" aria-hidden="true">
+          <polygon points="28,3 50,16 50,40 28,53 6,40 6,16" fill="#19202e" stroke="#d9a441" stroke-width="2.2" />
+          <path d="M28 19 L33 28 L28 37 L23 28 Z" fill="#f59e0b" />
+        </svg>
+        <div class="text-lg font-bold tracking-widest text-slate-50">
+          AETHERFORGE
+        </div>
+        <div class="text-xs text-slate-400">
+          Initializing playtable…
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
