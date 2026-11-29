@@ -2,13 +2,15 @@ import React, { useState } from 'react';
 import titleBgUrl from '../assets/images/title_bg_1794622448176.jpg';
 import { PREBUILT_DECKS } from '../engine/deckPresets';
 import { SavedDeck } from '../engine/localDeckStorage';
-import { GameMode } from '../engine/types';
+import { GameMode, MatchFormat } from '../engine/types';
 import { ManaSymbol } from './ManaSymbol';
 import { PWAInstallButton } from './PWAInstallModal';
 
 interface TitleScreenProps {
   mode: GameMode;
   onChangeMode: (mode: GameMode) => void;
+  matchFormat: MatchFormat;
+  onChangeMatchFormat: (format: MatchFormat) => void;
   selectedDeck0Id: string;
   selectedDeck1Id: string;
   onSelectDeck0: (id: string) => void;
@@ -25,6 +27,8 @@ interface TitleScreenProps {
 export const TitleScreen: React.FC<TitleScreenProps> = ({
   mode,
   onChangeMode,
+  matchFormat,
+  onChangeMatchFormat,
   selectedDeck0Id,
   selectedDeck1Id,
   onSelectDeck0,
@@ -150,6 +154,39 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   }`}
                 >
                   P2P Direct Match
+                </button>
+              </div>
+            </div>
+
+            {/* Match Format Segmented Control (Bo1 vs Best of 3 with Inter-Game Sideboarding) */}
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs font-medium text-slate-400 whitespace-nowrap">
+                Match Format
+              </span>
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0b0e15] border border-slate-800 flex-1 max-w-[300px]">
+                <button
+                  type="button"
+                  data-testid="format-bo1-btn"
+                  onClick={() => onChangeMatchFormat('bo1')}
+                  className={`min-h-[34px] py-1 px-2.5 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    matchFormat === 'bo1'
+                      ? 'bg-slate-700 text-white shadow'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Single Game (Bo1)
+                </button>
+                <button
+                  type="button"
+                  data-testid="format-bo3-btn"
+                  onClick={() => onChangeMatchFormat('bo3')}
+                  className={`min-h-[34px] py-1 px-2.5 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    matchFormat === 'bo3'
+                      ? 'bg-amber-500 text-slate-950 shadow'
+                      : 'text-amber-200/80 hover:text-white'
+                  }`}
+                >
+                  Best of 3 (Sideboard)
                 </button>
               </div>
             </div>

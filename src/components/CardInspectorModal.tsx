@@ -150,9 +150,16 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
             variant="full"
           />
           {instance && (
-            <div className="text-xs text-slate-400 font-mono">
-              Zone: {instance.zone.toUpperCase()} · Owner:{' '}
-              {gameState?.players[instance.ownerId].name}
+            <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-slate-400 font-mono">
+              <span>
+                Zone: {instance.zone.toUpperCase()} · Owner:{' '}
+                {gameState?.players[instance.ownerId].name}
+              </span>
+              {instance.revealedToAll && (
+                <span className="px-1.5 py-0.5 rounded bg-cyan-950/90 border border-cyan-400/60 text-[10px] font-bold text-cyan-200 uppercase">
+                  Revealed
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -226,6 +233,29 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
                     </span>
                   </button>
                 )}
+
+                {/* Voluntary Tabletop Reveal Option for Own Hand Card */}
+                {isInHand &&
+                  instance.ownerId === activeControlPlayerId &&
+                  !instance.revealedToAll && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDispatch({
+                          type: 'REVEAL_CARD',
+                          playerId: instance.ownerId,
+                          instanceId: instance.instanceId,
+                        });
+                        onClose();
+                      }}
+                      className="w-full min-h-[40px] px-4 py-2 rounded-lg bg-cyan-950/70 hover:bg-cyan-900/70 border border-cyan-500/50 text-cyan-100 font-semibold text-xs flex items-center justify-between gap-3 transition-colors"
+                    >
+                      <span>Reveal {card.name} to Opponent</span>
+                      <span className="font-mono text-[10px] uppercase text-cyan-300">
+                        Public
+                      </span>
+                    </button>
+                  )}
 
                 {/* Graveyard Flashback Option */}
                 {isInGraveyard &&

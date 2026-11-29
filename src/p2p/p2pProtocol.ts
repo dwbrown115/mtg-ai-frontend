@@ -1,4 +1,10 @@
-import { AtomicCard, CardInstance, GameAction, GameState } from '../engine/types';
+import {
+  AtomicCard,
+  CardInstance,
+  GameAction,
+  GameState,
+  MatchFormat,
+} from '../engine/types';
 
 export type P2PRole = 'host' | 'guest';
 
@@ -32,12 +38,30 @@ export type P2PWireMessage =
       type: 'hello';
       role: P2PRole;
       submission: P2PDeckSubmission;
+      matchFormat?: MatchFormat;
     }
   | {
       type: 'state_sync';
       seq: number;
       state: GameState;
       reason?: string;
+    }
+  | {
+      type: 'series_sync';
+      format: MatchFormat;
+      gameNumber: number;
+      wins: [number, number];
+      lastGameLoserId: 0 | 1 | null;
+      nextStartingPlayerId: 0 | 1;
+      matchWinnerId: 0 | 1 | null;
+      inSideboarding: boolean;
+      sideboardReady: [boolean, boolean];
+    }
+  | {
+      type: 'sideboard_ready';
+      fromSeat: 0 | 1;
+      submission: P2PDeckSubmission;
+      chosenStarter?: 0 | 1;
     }
   | {
       type: 'action_request';
@@ -370,20 +394,42 @@ export function redactStateForSeat(
     { ...state.players[1] },
   ];
 
+  // Keep cards in opponent's hand visible if openHands is enabled OR that card is publicly revealed!
   if (!state.openHands) {
     players[opponentSeat] = {
       ...players[opponentSeat],
-      hand: players[opponentSeat].hand.map(redactCardInstance),
+      hand: players[opponentSeat].hand.map((inst) =>
+        inst.revealedToAll ? inst : redactCardInstance(inst)
+      ),
     };
   }
 
+  // If recipientSeat is actively resolving a library choice (search_library, look_top_library, scry),
+  // keep those specific library cards unredacted for recipientSeat so their modal can render them.
+  const recipientVisibleLibraryIds =
+    state.pendingChoice && state.pendingChoice.playerId === recipientSeat
+      ? new Set(state.pendingChoice.cardIds)
+      : null;
+
   players[0] = {
     ...players[0],
-    library: players[0].library.map(redactCardInstance),
+    library: players[0].library.map((inst) => {
+      if (inst.revealedToAll) return inst;
+      if (recipientSeat === 0 && recipientVisibleLibraryIds?.has(inst.instanceId)) {
+        return inst;
+      }
+      return redactCardInstance(inst);
+    }),
   };
   players[1] = {
     ...players[1],
-    library: players[1].library.map(redactCardInstance),
+    library: players[1].library.map((inst) => {
+      if (inst.revealedToAll) return inst;
+      if (recipientSeat === 1 && recipientVisibleLibraryIds?.has(inst.instanceId)) {
+        return inst;
+      }
+      return redactCardInstance(inst);
+    }),
   };
 
   return {
@@ -434,6 +480,8 @@ export function validatePeerAction(
     case 'CAST_SPELL':
     case 'ACTIVATE_ABILITY':
     case 'CYCLE_CARD':
+    case 'REVEAL_CARD':
+    case 'REVEAL_HAND':
     case 'CONCEDE':
     case 'SANDBOX_ROLL_DIE':
     case 'SANDBOX_ADJUST_LIFE':

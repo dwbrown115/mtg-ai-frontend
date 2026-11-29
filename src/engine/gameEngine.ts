@@ -1,4 +1,8 @@
 import {
+  doesPermanentEnterTapped,
+  evaluateBoardCondition,
+} from './conditions';
+import {
   addCounterToRecord,
   extractKeywordsFromCounters,
   getCounterCount,
@@ -9,6 +13,10 @@ import {
   removeCountersFromRecord,
   sumPtCounterModifiers,
 } from './counters';
+import {
+  matchesLibraryFilter,
+  normalizeLibraryFilter,
+} from './libraryOps';
 import {
   combineManaCosts,
   computeMaxAffordableX,
@@ -29,6 +37,8 @@ import {
   ParsedAbility,
   PlayerState,
   QuantityExpr,
+  RevealCardOutcome,
+  RevealEventCard,
   SpellMode,
   StackItem,
   TargetRequirement,
@@ -64,6 +74,11 @@ function shuffleInPlace<T>(arr: T[], rng: () => number = Math.random): T[] {
   for (let i = arr.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
     [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  for (const item of arr) {
+    if (item && typeof item === 'object' && 'revealedToAll' in item) {
+      (item as unknown as CardInstance).revealedToAll = false;
+    }
   }
   return arr;
 }
@@ -114,6 +129,37 @@ function addLog(
   });
   if (state.log.length > 80) {
     state.log.length = 80;
+  }
+}
+
+function recordRevealEvent(
+  state: GameState,
+  playerId: 0 | 1,
+  sourceName: string,
+  summary: string,
+  cards: RevealEventCard[]
+): void {
+  if (cards.length === 0) return;
+  if (!Array.isArray(state.revealHistory)) {
+    state.revealHistory = [];
+  }
+  const id = `rev_${state.nextUid++}`;
+  state.revealHistory.unshift({
+    id,
+    turn: state.turnNumber,
+    phase: state.phase,
+    playerId,
+    playerName: state.players[playerId].name,
+    sourceName,
+    summary,
+    cards: cards.map((entry) => ({
+      instanceId: entry.instanceId,
+      card: entry.card,
+      outcome: entry.outcome,
+    })),
+  });
+  if (state.revealHistory.length > 25) {
+    state.revealHistory.length = 25;
   }
 }
 
@@ -213,6 +259,7 @@ export function createInitialGameState(
     winnerId: null,
     winReason: null,
     log: [],
+    revealHistory: [],
     stats: {
       turnsPlayed: 1,
       spellsCast: [0, 0],
@@ -885,6 +932,23 @@ export function canActivatePermanentAbility(
     }
   }
 
+  if (cost.activationCondition) {
+    const ok = evaluateBoardCondition(
+      state,
+      playerId,
+      cost.activationCondition,
+      perm.instanceId,
+      (c) => getEffectiveStats(c, state).power
+    );
+    if (!ok) {
+      return {
+        activatable: false,
+        reason: 'Boardstate condition not met',
+        targetRequirements: [],
+      };
+    }
+  }
+
   if (cost.loyaltyDelta !== undefined) {
     if (perm.loyaltyUsedThisTurn) {
       return {
@@ -1240,6 +1304,7 @@ function resetCardForZoneChange(
   card.castXValue = undefined;
   card.wasKicked = undefined;
   card.castFromFlashback = undefined;
+  card.revealedToAll = false;
   card.counters = {};
   if (card.card.loyalty && /^\d+$/.test(card.card.loyalty)) {
     card.counters.loyalty = parseInt(card.card.loyalty, 10);
@@ -1430,6 +1495,18 @@ function enqueueTriggeredAbility(
   wasKicked?: boolean,
   sourceLkiOverride?: EffectiveStats
 ): void {
+  // CR 603.4 Intervening-if check at trigger time
+  if (ab.condition) {
+    const condMet = evaluateBoardCondition(
+      state,
+      controllerId,
+      ab.condition,
+      sourcePerm.instanceId,
+      (c) => getEffectiveStats(c, state).power
+    );
+    if (!condMet) return;
+  }
+
   const reqs = ab.targets ?? [];
   const sel = selectAutoTargetsForTrigger(
     state,
@@ -1446,6 +1523,11 @@ function enqueueTriggeredAbility(
       ? getEffectiveStats(sourcePerm, state)
       : undefined);
 
+  // CR 603.4: Intervening-if must ALSO be re-checked upon resolution
+  const triggerEffects: EffectAtom[] = ab.condition
+    ? [{ type: 'CONDITIONAL', condition: ab.condition, effects: ab.effects }]
+    : ab.effects;
+
   state.stack.push({
     stackId: `stk_${state.nextUid++}`,
     sourceInstanceId: sourcePerm.instanceId,
@@ -1454,7 +1536,7 @@ function enqueueTriggeredAbility(
     card: sourcePerm.card,
     kind: 'triggered',
     sourceLki: lki,
-    effects: ab.effects,
+    effects: triggerEffects,
     targetIds: sel.chosen,
     targetRequirements: reqs,
     xValue,
@@ -1953,9 +2035,25 @@ function resolveQuantity(
 
 function enterBattlefield(state: GameState, perm: CardInstance): void {
   const player = state.players[perm.controllerId];
-  const entersTapped = perm.parsedAbilities.some((a) => a.kind === 'enters_tapped');
+  const hasConditionalEntersTapped = perm.parsedAbilities.some(
+    (a) =>
+      a.kind === 'enters_tapped' &&
+      Boolean(a.entersTappedUnless || a.entersTappedIf)
+  );
+  const entersTapped = doesPermanentEnterTapped(
+    state,
+    perm,
+    (c) => getEffectiveStats(c, state).power
+  );
   perm.zone = 'battlefield';
   perm.tapped = entersTapped;
+  if (hasConditionalEntersTapped) {
+    addLog(
+      state,
+      `${perm.card.name} enters ${entersTapped ? 'tapped' : 'untapped'} (boardstate condition ${entersTapped ? 'unmet' : 'met'}).`,
+      'info'
+    );
+  }
   perm.summoningSick = perm.card.types.includes('Creature');
   perm.damageMarked = 0;
   perm.deathtouchDamageReceived = false;
@@ -2701,38 +2799,30 @@ function executeEffectAtoms(
       }
       case 'SEARCH_BASIC_LAND':
       case 'SEARCH_LIBRARY': {
-        const filter = eff.type === 'SEARCH_BASIC_LAND' ? 'basic_land' : eff.filter;
+        const rawFilter =
+          eff.type === 'SEARCH_BASIC_LAND' ? 'basic_land' : eff.filter;
+        const normalizedFilter = normalizeLibraryFilter(rawFilter);
         const destination =
           eff.type === 'SEARCH_BASIC_LAND' ? 'battlefield' : eff.destination;
         const entersTapped = Boolean(eff.entersTapped);
+        const reveal =
+          eff.type === 'SEARCH_BASIC_LAND'
+            ? true
+            : eff.reveal ??
+              (destination === 'battlefield' || normalizedFilter.kind !== 'any');
+        const optionalFailToFind =
+          eff.type === 'SEARCH_BASIC_LAND'
+            ? true
+            : eff.optionalFailToFind ?? normalizedFilter.kind !== 'any';
 
-        const matchesFilter = (c: CardInstance) => {
-          if (filter === 'basic_land') {
-            return (
-              c.card.types.includes('Land') &&
-              (c.card.supertypes?.includes('Basic') ||
-                c.card.type?.toLowerCase().includes('basic') ||
-                ['Plains', 'Island', 'Swamp', 'Mountain', 'Forest', 'Wastes'].includes(
-                  c.card.name
-                ))
-            );
-          }
-          if (filter === 'creature') return c.card.types.includes('Creature');
-          if (filter === 'artifact_or_enchantment') {
-            return (
-              c.card.types.includes('Artifact') ||
-              c.card.types.includes('Enchantment')
-            );
-          }
-          return true;
-        };
-
-        const matchingCards = controller.library.filter(matchesFilter);
+        const matchingCards = controller.library.filter((c) =>
+          matchesLibraryFilter(c.card, normalizedFilter)
+        );
         if (matchingCards.length === 0) {
           shuffleInPlace(controller.library);
           addLog(
             state,
-            `${controller.name} searches library (no matching cards found) and shuffles.`,
+            `${controller.name} searches library (no matching ${normalizedFilter.label}s found) and shuffles.`,
             'info'
           );
           break;
@@ -2740,8 +2830,7 @@ function executeEffectAtoms(
 
         if (controller.isAi) {
           let chosen = matchingCards[0];
-          if (filter === 'basic_land') {
-            // Pick basic land subtype the AI controls fewest of
+          if (normalizedFilter.kind === 'basic_land') {
             chosen = [...matchingCards].sort((a, b) => {
               const countA = controller.battlefield.filter(
                 (p) => p.card.name === a.card.name
@@ -2751,50 +2840,322 @@ function executeEffectAtoms(
               ).length;
               return countA - countB;
             })[0];
+          } else {
+            const landsOnBoard = controller.battlefield.filter((p) =>
+              p.card.types.includes('Land')
+            ).length;
+            chosen = [...matchingCards].sort((a, b) => {
+              if (landsOnBoard < 3) {
+                const aLand = a.card.types.includes('Land') ? 1 : 0;
+                const bLand = b.card.types.includes('Land') ? 1 : 0;
+                if (aLand !== bLand) return bLand - aLand;
+              }
+              return (b.card.manaValue ?? 0) - (a.card.manaValue ?? 0);
+            })[0];
           }
           controller.library = controller.library.filter(
             (c) => c.instanceId !== chosen.instanceId
           );
           shuffleInPlace(controller.library);
+
           if (destination === 'battlefield') {
             enterBattlefield(state, chosen);
             if (entersTapped) chosen.tapped = true;
+            recordRevealEvent(
+              state,
+              controllerId,
+              sourceCard.name,
+              `${controller.name} searched and put ${chosen.card.name} onto the battlefield${entersTapped ? ' tapped' : ''}.`,
+              [
+                {
+                  instanceId: chosen.instanceId,
+                  card: chosen.card,
+                  outcome: 'battlefield',
+                },
+              ]
+            );
             addLog(
               state,
               `${controller.name} searches library, puts ${chosen.card.name} onto the battlefield${entersTapped ? ' tapped' : ''}, and shuffles.`,
               'action'
             );
+          } else if (destination === 'top_of_library') {
+            chosen.zone = 'library';
+            chosen.revealedToAll = reveal;
+            controller.library.unshift(chosen);
+            if (reveal) {
+              recordRevealEvent(
+                state,
+                controllerId,
+                sourceCard.name,
+                `${controller.name} revealed ${chosen.card.name} and put it on top of their library.`,
+                [
+                  {
+                    instanceId: chosen.instanceId,
+                    card: chosen.card,
+                    outcome: 'top_of_library',
+                  },
+                ]
+              );
+              addLog(
+                state,
+                `${controller.name} searches library, reveals ${chosen.card.name}, shuffles, and puts it on top of library.`,
+                'action'
+              );
+            } else {
+              addLog(
+                state,
+                `${controller.name} searches library, shuffles, and puts a card on top of library (not revealed).`,
+                'action'
+              );
+            }
           } else {
             chosen.zone = 'hand';
+            chosen.revealedToAll = reveal;
             controller.hand.push(chosen);
-            addLog(
-              state,
-              `${controller.name} searches library for a card, puts it into hand, and shuffles.`,
-              'action'
-            );
+            if (reveal) {
+              recordRevealEvent(
+                state,
+                controllerId,
+                sourceCard.name,
+                `${controller.name} revealed ${chosen.card.name} and put it into their hand.`,
+                [
+                  {
+                    instanceId: chosen.instanceId,
+                    card: chosen.card,
+                    outcome: 'hand',
+                  },
+                ]
+              );
+              addLog(
+                state,
+                `${controller.name} searches library, reveals ${chosen.card.name}, puts it into hand, and shuffles.`,
+                'action'
+              );
+            } else {
+              addLog(
+                state,
+                `${controller.name} searches library, puts a card into hand (not revealed), and shuffles.`,
+                'action'
+              );
+            }
           }
         } else {
-          const filterLabel =
-            filter === 'basic_land'
-              ? 'basic land card'
-              : filter === 'creature'
-              ? 'creature card'
-              : filter === 'artifact_or_enchantment'
-              ? 'artifact or enchantment card'
-              : 'card';
+          const destText =
+            destination === 'battlefield'
+              ? `onto the battlefield${entersTapped ? ' tapped' : ''}`
+              : destination === 'top_of_library'
+              ? 'on top of your library'
+              : 'into your hand';
           state.pendingChoice = {
             kind: 'search_library',
             playerId: controllerId,
             count: 1,
             cardIds: matchingCards.map((c) => c.instanceId),
+            sourceName: sourceCard.name,
             destination,
             entersTapped,
-            optionalFailToFind: filter !== 'any',
-            prompt: `Search your library for a ${filterLabel} to put ${
-              destination === 'battlefield'
-                ? `onto the battlefield${entersTapped ? ' tapped' : ''}`
-                : 'into your hand'
-            }, then shuffle.`,
+            reveal,
+            optionalFailToFind,
+            filterLabel: normalizedFilter.label,
+            prompt: `Search your library for a ${normalizedFilter.label}${
+              reveal && destination !== 'battlefield' ? ', reveal it,' : ''
+            } and put it ${destText}, then shuffle.`,
+          };
+        }
+        break;
+      }
+      case 'LOOK_TOP_LIBRARY': {
+        const count = Math.max(0, resolveQuantity(eff.count, qtyCtx));
+        const topCards = controller.library.slice(
+          0,
+          Math.min(count, controller.library.length)
+        );
+        if (topCards.length === 0) {
+          addLog(
+            state,
+            `${controller.name} has no cards left in library to ${
+              eff.revealAll ? 'reveal' : 'look at'
+            }.`,
+            'info'
+          );
+          break;
+        }
+
+        const eligibleCards =
+          eff.pickCount > 0
+            ? topCards.filter((c) =>
+                matchesLibraryFilter(c.card, eff.pickFilter)
+              )
+            : [];
+        const maxPick = Math.min(eff.pickCount, eligibleCards.length);
+
+        if (controller.isAi) {
+          const landsOnBoard = controller.battlefield.filter((p) =>
+            p.card.types.includes('Land')
+          ).length;
+          const sortedEligible = [...eligibleCards].sort((a, b) => {
+            if (landsOnBoard < 3) {
+              const aLand = a.card.types.includes('Land') ? 1 : 0;
+              const bLand = b.card.types.includes('Land') ? 1 : 0;
+              if (aLand !== bLand) return bLand - aLand;
+            }
+            return (b.card.manaValue ?? 0) - (a.card.manaValue ?? 0);
+          });
+          const picked = sortedEligible.slice(0, maxPick);
+          const pickedSet = new Set(picked.map((c) => c.instanceId));
+          const rest = topCards.filter((c) => !pickedSet.has(c.instanceId));
+
+          controller.library.splice(0, topCards.length);
+
+          for (const cardInst of picked) {
+            if (eff.pickDestination === 'battlefield') {
+              enterBattlefield(state, cardInst);
+              if (eff.entersTapped) cardInst.tapped = true;
+            } else if (eff.pickDestination === 'top_of_library') {
+              cardInst.zone = 'library';
+              cardInst.revealedToAll = eff.revealAll || eff.revealPicked;
+              controller.library.unshift(cardInst);
+            } else {
+              cardInst.zone = 'hand';
+              cardInst.revealedToAll = eff.revealAll || eff.revealPicked;
+              controller.hand.push(cardInst);
+            }
+          }
+
+          if (eff.restDestination === 'top_of_library') {
+            for (const c of rest) {
+              c.zone = 'library';
+              c.revealedToAll = eff.revealAll;
+            }
+            controller.library.unshift(...rest);
+          } else {
+            for (const c of rest) {
+              c.revealedToAll = false;
+              if (eff.restDestination === 'graveyard') {
+                c.zone = 'graveyard';
+                controller.graveyard.push(c);
+              } else if (eff.restDestination === 'exile') {
+                c.zone = 'exile';
+                controller.exile.push(c);
+              } else {
+                c.zone = 'library';
+                controller.library.push(c);
+              }
+            }
+          }
+
+          const pickOutcome: RevealCardOutcome =
+            eff.pickDestination === 'battlefield'
+              ? 'battlefield'
+              : eff.pickDestination === 'top_of_library'
+              ? 'top_of_library'
+              : 'hand';
+          const restOutcome: RevealCardOutcome = eff.restDestination;
+
+          if (eff.revealAll) {
+            const entries: RevealEventCard[] = topCards.map((c) => ({
+              instanceId: c.instanceId,
+              card: c.card,
+              outcome: pickedSet.has(c.instanceId) ? pickOutcome : restOutcome,
+            }));
+            recordRevealEvent(
+              state,
+              controllerId,
+              sourceCard.name,
+              `${controller.name} revealed the top ${topCards.length} cards (${
+                picked.length > 0
+                  ? `took ${picked.map((p) => p.card.name).join(', ')}`
+                  : 'took none'
+              }, rest → ${eff.restDestination.replace(/_/g, ' ')}).`,
+              entries
+            );
+            addLog(
+              state,
+              `${controller.name} reveals top ${topCards.length} (${topCards
+                .map((c) => c.card.name)
+                .join(', ')})${
+                picked.length > 0
+                  ? `, puts ${picked.map((c) => c.card.name).join(', ')} into ${eff.pickDestination.replace(/_/g, ' ')}`
+                  : ''
+              }, rest to ${eff.restDestination.replace(/_/g, ' ')}.`,
+              'action'
+            );
+          } else if (eff.revealPicked && picked.length > 0) {
+            recordRevealEvent(
+              state,
+              controllerId,
+              sourceCard.name,
+              `${controller.name} looked at top ${topCards.length} and revealed ${picked
+                .map((p) => p.card.name)
+                .join(', ')} (→ ${eff.pickDestination.replace(/_/g, ' ')}).`,
+              picked.map((p) => ({
+                instanceId: p.instanceId,
+                card: p.card,
+                outcome: pickOutcome,
+              }))
+            );
+            addLog(
+              state,
+              `${controller.name} looks at top ${topCards.length}, reveals ${picked
+                .map((c) => c.card.name)
+                .join(', ')} and puts ${picked.length > 1 ? 'them' : 'it'} into ${eff.pickDestination.replace(/_/g, ' ')}, rest to ${eff.restDestination.replace(/_/g, ' ')}.`,
+              'action'
+            );
+          } else {
+            addLog(
+              state,
+              `${controller.name} looks at top ${topCards.length} cards, puts ${picked.length} into ${eff.pickDestination.replace(/_/g, ' ')} (not revealed), rest to ${eff.restDestination.replace(/_/g, ' ')}.`,
+              'action'
+            );
+          }
+        } else {
+          const restText =
+            eff.restDestination === 'graveyard'
+              ? 'put the rest into your graveyard'
+              : eff.restDestination === 'exile'
+              ? 'exile the rest'
+              : eff.restDestination === 'top_of_library'
+              ? 'put the rest back on top of your library in any order'
+              : 'put the rest on the bottom of your library in any order';
+          const pickDestText =
+            eff.pickDestination === 'battlefield'
+              ? `onto the battlefield${eff.entersTapped ? ' tapped' : ''}`
+              : eff.pickDestination === 'top_of_library'
+              ? 'on top of your library'
+              : 'into your hand';
+          const leadVerb = eff.revealAll ? 'Reveal' : 'Look at';
+          const prompt =
+            eff.pickCount === 0
+              ? `${leadVerb} the top ${topCards.length} card${
+                  topCards.length === 1 ? '' : 's'
+                } of your library and ${restText}.`
+              : `${leadVerb} the top ${topCards.length} card${
+                  topCards.length === 1 ? '' : 's'
+                } of your library. ${
+                  eff.pickOptional ? 'You may choose up to ' : 'Choose '
+                }${eff.pickCount >= 99 ? 'any number of' : eff.pickCount} ${
+                  eff.pickFilter.label
+                }${eff.pickCount > 1 ? 's' : ''}${
+                  !eff.revealAll && eff.revealPicked ? ' (revealed)' : ''
+                } to put ${pickDestText}, and ${restText}.`;
+
+          state.pendingChoice = {
+            kind: 'look_top_library',
+            playerId: controllerId,
+            count: topCards.length,
+            cardIds: topCards.map((c) => c.instanceId),
+            eligibleCardIds: eligibleCards.map((c) => c.instanceId),
+            sourceName: sourceCard.name,
+            revealAll: eff.revealAll,
+            revealPicked: eff.revealPicked,
+            pickCount: eff.pickCount,
+            pickOptional: eff.pickOptional,
+            destination: eff.pickDestination,
+            entersTapped: eff.entersTapped,
+            restDestination: eff.restDestination,
+            filterLabel: eff.pickFilter.label,
+            prompt,
           };
         }
         break;
@@ -2926,6 +3287,30 @@ function executeEffectAtoms(
           if (found && found.zone === 'battlefield') {
             tryUntapPermanent(state, found.card);
           }
+        }
+        break;
+      }
+      case 'CONDITIONAL': {
+        const rawMet = evaluateBoardCondition(
+          state,
+          controllerId,
+          eff.condition,
+          sourceInstanceId,
+          (c) => getEffectiveStats(c, state).power
+        );
+        const shouldRun = eff.negate ? !rawMet : rawMet;
+        if (shouldRun) {
+          executeEffectAtoms(
+            state,
+            controllerId,
+            sourceInstanceId,
+            sourceCard,
+            eff.effects,
+            targetIds,
+            xValue,
+            wasKicked,
+            sourceLki
+          );
         }
         break;
       }
@@ -3920,6 +4305,59 @@ export function applyGameAction(prevState: GameState, action: GameAction): GameS
       state.openHands = !state.openHands;
       return state;
     }
+    case 'REVEAL_CARD': {
+      const player = state.players[action.playerId];
+      const card = player.hand.find((c) => c.instanceId === action.instanceId);
+      if (!card) return state;
+      card.revealedToAll = true;
+      recordRevealEvent(
+        state,
+        action.playerId,
+        'Hand Reveal',
+        `${player.name} revealed ${card.card.name} from their hand.`,
+        [
+          {
+            instanceId: card.instanceId,
+            card: card.card,
+            outcome: 'revealed',
+          },
+        ]
+      );
+      addLog(
+        state,
+        `${player.name} reveals ${card.card.name} from their hand.`,
+        'action'
+      );
+      return state;
+    }
+    case 'REVEAL_HAND': {
+      const player = state.players[action.playerId];
+      if (player.hand.length === 0) return state;
+      for (const c of player.hand) {
+        c.revealedToAll = true;
+      }
+      recordRevealEvent(
+        state,
+        action.playerId,
+        'Reveal Hand',
+        `${player.name} revealed their entire hand (${player.hand.length} card${
+          player.hand.length === 1 ? '' : 's'
+        }).`,
+        player.hand.map((c) => ({
+          instanceId: c.instanceId,
+          card: c.card,
+          outcome: 'revealed',
+        }))
+      );
+      addLog(
+        state,
+        `${player.name} reveals their hand: ${player.hand
+          .map((c) => c.card.name)
+          .join(', ')}.`,
+        'action'
+      );
+      return state;
+    }
     case 'TOGGLE_AUTO_RESOLVE': {
       state.autoResolveStack = !state.autoResolveStack;
       return state;
@@ -4357,7 +4795,10 @@ export function applyGameAction(prevState: GameState, action: GameAction): GameS
       const hasInteractiveSearch =
         !player.isAi &&
         ability.effects.some(
-          (e) => e.type === 'SEARCH_LIBRARY' || e.type === 'SEARCH_BASIC_LAND'
+          (e) =>
+            e.type === 'SEARCH_LIBRARY' ||
+            e.type === 'SEARCH_BASIC_LAND' ||
+            e.type === 'LOOK_TOP_LIBRARY'
         );
       if (hasInteractiveSearch && !state.autoResolveStack) {
         const topItem = state.stack[state.stack.length - 1];
@@ -4476,6 +4917,7 @@ export function applyGameAction(prevState: GameState, action: GameAction): GameS
         player.hand = player.hand.filter((c) => !bottomSet.has(c.instanceId));
         for (const c of toBottom) {
           c.zone = 'library';
+          c.revealedToAll = false;
           player.library.push(c);
         }
         addLog(
@@ -4485,6 +4927,11 @@ export function applyGameAction(prevState: GameState, action: GameAction): GameS
         );
       } else if (choice.kind === 'search_library') {
         const chosenId = action.selectedCardId;
+        const shouldReveal = Boolean(
+          choice.reveal ?? choice.destination === 'battlefield'
+        );
+        const sourceLabel = choice.sourceName ?? 'Library Search';
+
         if (chosenId) {
           const idx = player.library.findIndex(
             (c) => c.instanceId === chosenId
@@ -4495,6 +4942,21 @@ export function applyGameAction(prevState: GameState, action: GameAction): GameS
             if (choice.destination === 'battlefield') {
               enterBattlefield(state, picked);
               if (choice.entersTapped) picked.tapped = true;
+              recordRevealEvent(
+                state,
+                choice.playerId,
+                sourceLabel,
+                `${player.name} searched and put ${picked.card.name} onto the battlefield${
+                  choice.entersTapped ? ' tapped' : ''
+                }.`,
+                [
+                  {
+                    instanceId: picked.instanceId,
+                    card: picked.card,
+                    outcome: 'battlefield',
+                  },
+                ]
+              );
               addLog(
                 state,
                 `${player.name} searches library, puts ${picked.card.name} onto the battlefield${
@@ -4502,14 +4964,66 @@ export function applyGameAction(prevState: GameState, action: GameAction): GameS
                 }, and shuffles.`,
                 'action'
               );
+            } else if (choice.destination === 'top_of_library') {
+              picked.zone = 'library';
+              picked.revealedToAll = shouldReveal;
+              player.library.unshift(picked);
+              if (shouldReveal) {
+                recordRevealEvent(
+                  state,
+                  choice.playerId,
+                  sourceLabel,
+                  `${player.name} revealed ${picked.card.name} and put it on top of their library.`,
+                  [
+                    {
+                      instanceId: picked.instanceId,
+                      card: picked.card,
+                      outcome: 'top_of_library',
+                    },
+                  ]
+                );
+                addLog(
+                  state,
+                  `${player.name} searches library, reveals ${picked.card.name}, shuffles, and puts it on top of library.`,
+                  'action'
+                );
+              } else {
+                addLog(
+                  state,
+                  `${player.name} searches library, shuffles, and puts a card on top of library (not revealed).`,
+                  'action'
+                );
+              }
             } else {
               picked.zone = 'hand';
+              picked.revealedToAll = shouldReveal;
               player.hand.push(picked);
-              addLog(
-                state,
-                `${player.name} searches library, puts a card into hand, and shuffles.`,
-                'action'
-              );
+              if (shouldReveal) {
+                recordRevealEvent(
+                  state,
+                  choice.playerId,
+                  sourceLabel,
+                  `${player.name} revealed ${picked.card.name} and put it into their hand.`,
+                  [
+                    {
+                      instanceId: picked.instanceId,
+                      card: picked.card,
+                      outcome: 'hand',
+                    },
+                  ]
+                );
+                addLog(
+                  state,
+                  `${player.name} searches library, reveals ${picked.card.name}, puts it into hand, and shuffles.`,
+                  'action'
+                );
+              } else {
+                addLog(
+                  state,
+                  `${player.name} searches library, puts a card into hand (not revealed), and shuffles.`,
+                  'action'
+                );
+              }
             }
           }
         } else {
@@ -4520,12 +5034,191 @@ export function applyGameAction(prevState: GameState, action: GameAction): GameS
             'info'
           );
         }
+      } else if (choice.kind === 'look_top_library') {
+        const lookedIdSet = new Set(choice.cardIds);
+        const lookedMap = new Map<string, CardInstance>();
+        for (const c of player.library) {
+          if (lookedIdSet.has(c.instanceId)) {
+            lookedMap.set(c.instanceId, c);
+          }
+        }
+        const lookedCards = choice.cardIds
+          .map((id) => lookedMap.get(id))
+          .filter((c): c is CardInstance => Boolean(c));
+
+        // Remove looked-at cards from library before placing them in destinations
+        player.library = player.library.filter(
+          (c) => !lookedIdSet.has(c.instanceId)
+        );
+
+        const eligibleSet = new Set(choice.eligibleCardIds ?? choice.cardIds);
+        const maxPick = choice.pickCount ?? 1;
+        const requestedPickIds =
+          action.pickedIds ??
+          (action.selectedCardId ? [action.selectedCardId] : []);
+        const validPickedIds = requestedPickIds
+          .filter((id) => eligibleSet.has(id) && lookedMap.has(id))
+          .slice(0, maxPick);
+        const pickedSet = new Set(validPickedIds);
+
+        const pickedCards = validPickedIds
+          .map((id) => lookedMap.get(id)!)
+          .filter(Boolean);
+
+        // Preserve user-specified order for remaining cards (for bottom/top ordering)
+        const remainingPool = lookedCards.filter(
+          (c) => !pickedSet.has(c.instanceId)
+        );
+        const orderedRestIds = action.orderedRestIds ?? [];
+        const orderedRest: CardInstance[] = [];
+        const addedRest = new Set<string>();
+        for (const id of orderedRestIds) {
+          if (!pickedSet.has(id) && lookedMap.has(id) && !addedRest.has(id)) {
+            orderedRest.push(lookedMap.get(id)!);
+            addedRest.add(id);
+          }
+        }
+        for (const c of remainingPool) {
+          if (!addedRest.has(c.instanceId)) {
+            orderedRest.push(c);
+            addedRest.add(c.instanceId);
+          }
+        }
+
+        const pickDest = choice.destination ?? 'hand';
+        const restDest = choice.restDestination ?? 'bottom_of_library';
+        const revealAll = Boolean(choice.revealAll);
+        const revealPicked = Boolean(choice.revealPicked || revealAll);
+        const sourceLabel = choice.sourceName ?? 'Top of Library';
+
+        // Move picked cards
+        if (pickDest === 'top_of_library') {
+          for (const c of pickedCards) {
+            c.zone = 'library';
+            c.revealedToAll = revealPicked;
+          }
+          player.library.unshift(...pickedCards);
+        } else {
+          for (const c of pickedCards) {
+            if (pickDest === 'battlefield') {
+              enterBattlefield(state, c);
+              if (choice.entersTapped) c.tapped = true;
+            } else {
+              c.zone = 'hand';
+              c.revealedToAll = revealPicked;
+              player.hand.push(c);
+            }
+          }
+        }
+
+        // Move remaining cards
+        if (restDest === 'top_of_library') {
+          for (const c of orderedRest) {
+            c.zone = 'library';
+            c.revealedToAll = revealAll;
+          }
+          player.library.unshift(...orderedRest);
+        } else {
+          for (const c of orderedRest) {
+            c.revealedToAll = false;
+            if (restDest === 'graveyard') {
+              c.zone = 'graveyard';
+              player.graveyard.push(c);
+            } else if (restDest === 'exile') {
+              c.zone = 'exile';
+              player.exile.push(c);
+            } else {
+              c.zone = 'library';
+              player.library.push(c);
+            }
+          }
+        }
+
+        const pickOutcome: RevealCardOutcome =
+          pickDest === 'battlefield'
+            ? 'battlefield'
+            : pickDest === 'top_of_library'
+            ? 'top_of_library'
+            : 'hand';
+        const restOutcome: RevealCardOutcome = restDest;
+
+        if (revealAll) {
+          const entries: RevealEventCard[] = lookedCards.map((c) => ({
+            instanceId: c.instanceId,
+            card: c.card,
+            outcome: pickedSet.has(c.instanceId) ? pickOutcome : restOutcome,
+          }));
+          recordRevealEvent(
+            state,
+            choice.playerId,
+            sourceLabel,
+            `${player.name} revealed the top ${lookedCards.length} cards (${
+              pickedCards.length > 0
+                ? `took ${pickedCards.map((c) => c.card.name).join(', ')}`
+                : 'took none'
+            }, rest → ${restDest.replace(/_/g, ' ')}).`,
+            entries
+          );
+          addLog(
+            state,
+            `${player.name} reveals top ${lookedCards.length} (${lookedCards
+              .map((c) => c.card.name)
+              .join(', ')})${
+              pickedCards.length > 0
+                ? `, puts ${pickedCards
+                    .map((c) => c.card.name)
+                    .join(', ')} into ${pickDest.replace(/_/g, ' ')}`
+                : ''
+            }, rest to ${restDest.replace(/_/g, ' ')}.`,
+            'action'
+          );
+        } else if (revealPicked && pickedCards.length > 0) {
+          recordRevealEvent(
+            state,
+            choice.playerId,
+            sourceLabel,
+            `${player.name} looked at top ${lookedCards.length} and revealed ${pickedCards
+              .map((c) => c.card.name)
+              .join(', ')} (→ ${pickDest.replace(/_/g, ' ')}).`,
+            pickedCards.map((c) => ({
+              instanceId: c.instanceId,
+              card: c.card,
+              outcome: pickOutcome,
+            }))
+          );
+          addLog(
+            state,
+            `${player.name} looks at top ${lookedCards.length}, reveals ${pickedCards
+              .map((c) => c.card.name)
+              .join(', ')} and puts ${
+              pickedCards.length > 1 ? 'them' : 'it'
+            } into ${pickDest.replace(/_/g, ' ')}, rest to ${restDest.replace(
+              /_/g,
+              ' '
+            )}.`,
+            'action'
+          );
+        } else {
+          addLog(
+            state,
+            `${player.name} looks at top ${lookedCards.length} cards${
+              pickedCards.length > 0
+                ? `, puts ${pickedCards.length} into ${pickDest.replace(
+                    /_/g,
+                    ' '
+                  )} (not revealed)`
+                : ''
+            }, rest to ${restDest.replace(/_/g, ' ')}.`,
+            'action'
+          );
+        }
       } else if (choice.kind === 'discard') {
         const discSet = new Set(action.discardIds ?? []);
         const toDiscard = player.hand.filter((c) => discSet.has(c.instanceId));
         player.hand = player.hand.filter((c) => !discSet.has(c.instanceId));
         for (const d of toDiscard) {
           d.zone = 'graveyard';
+          d.revealedToAll = false;
           player.graveyard.push(d);
         }
         addLog(

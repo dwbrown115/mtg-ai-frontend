@@ -107,20 +107,29 @@ export const DeckWorkshopModal: React.FC<DeckWorkshopModalProps> = ({
   }, [query, registryTick]);
 
   const previewCustomCard: AtomicCard = useMemo(() => {
-    const parsedCost = parseManaCost(customManaCost);
-    const colors = (['W', 'U', 'B', 'R', 'G'] as const).filter(
-      (c) => parsedCost.colors[c] > 0
+    const isLand = customMainType === 'Land';
+    const parsedCost = isLand ? null : parseManaCost(customManaCost);
+    const colors = parsedCost
+      ? (['W', 'U', 'B', 'R', 'G'] as const).filter(
+          (c) => parsedCost.colors[c] > 0
+        )
+      : [];
+    const oracleColors = (['W', 'U', 'B', 'R', 'G'] as const).filter((c) =>
+      customOracle.includes(`{${c}}`)
     );
+    const colorIdentity = isLand
+      ? oracleColors
+      : Array.from(new Set([...colors, ...oracleColors]));
     const subs = customSubtypes
       .trim()
       .split(/\s+/)
       .filter(Boolean);
     return {
       name: customName.trim() || 'Untitled Card',
-      manaCost: customMainType === 'Land' ? undefined : customManaCost.trim(),
-      manaValue: parsedCost.cmc,
+      manaCost: isLand ? undefined : customManaCost.trim(),
+      manaValue: parsedCost ? parsedCost.cmc : 0,
       colors,
-      colorIdentity: colors,
+      colorIdentity,
       type: `${customMainType}${subs.length > 0 ? ` — ${subs.join(' ')}` : ''}`,
       types: [customMainType],
       subtypes: subs,

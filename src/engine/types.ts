@@ -1,3 +1,10 @@
+import type {
+  LegacySearchFilter,
+  LibraryCardFilter,
+  LibraryPickDestination,
+  LookTopRestDestination,
+} from './libraryOps';
+
 export type ManaColor = 'W' | 'U' | 'B' | 'R' | 'G' | 'C';
 
 export type ManaPool = Record<ManaColor, number>;
@@ -116,6 +123,79 @@ export type DynamicStatSource =
   | 'graveyard_cards'
   | 'graveyard_spells';
 
+export interface BoardPermanentFilter {
+  cardType?: string;
+  subtype?: string;
+  supertype?: string;
+  color?: ManaColor;
+  keyword?: string;
+  excludeSelf?: boolean;
+  excludeNonland?: boolean;
+  minPower?: number;
+  maxPower?: number;
+  mustBeTapped?: boolean;
+  mustBeUntapped?: boolean;
+  mustHaveCounters?: boolean;
+}
+
+export type BoardCondition =
+  | {
+      kind: 'control_count';
+      controller: 'self' | 'opponent' | 'any';
+      filter: BoardPermanentFilter;
+      comparator: 'gte' | 'lte' | 'eq';
+      count: number;
+    }
+  | {
+      kind: 'hand_contains';
+      filter: BoardPermanentFilter;
+      excludeSelf?: boolean;
+    }
+  | {
+      kind: 'hand_count';
+      controller: 'self' | 'opponent';
+      comparator: 'gte' | 'lte' | 'eq';
+      count: number;
+    }
+  | {
+      kind: 'graveyard_count';
+      controller: 'self' | 'opponent';
+      cardType?: string;
+      comparator: 'gte' | 'lte' | 'eq';
+      count: number;
+    }
+  | {
+      kind: 'graveyard_card_types';
+      controller: 'self' | 'opponent';
+      comparator: 'gte' | 'lte';
+      count: number;
+    }
+  | {
+      kind: 'life_compare';
+      controller: 'self' | 'opponent';
+      comparator: 'gte' | 'lte';
+      amount: number;
+    }
+  | {
+      kind: 'opponent_more_lands';
+    }
+  | {
+      kind: 'opponent_count_gte';
+      count: number;
+    }
+  | {
+      kind: 'or';
+      conditions: BoardCondition[];
+    }
+  | {
+      kind: 'and';
+      conditions: BoardCondition[];
+    }
+  | {
+      kind: 'not';
+      condition: BoardCondition;
+    };
+
 export type EffectAtom =
   | {
       type: 'ADD_MANA';
@@ -221,13 +301,33 @@ export type EffectAtom =
   | { type: 'SEARCH_BASIC_LAND'; entersTapped: boolean }
   | {
       type: 'SEARCH_LIBRARY';
-      filter: 'basic_land' | 'creature' | 'artifact_or_enchantment' | 'any';
-      destination: 'battlefield' | 'hand';
+      filter: LibraryCardFilter | LegacySearchFilter;
+      destination: LibraryPickDestination;
       entersTapped?: boolean;
+      reveal?: boolean;
+      optionalFailToFind?: boolean;
+    }
+  | {
+      type: 'LOOK_TOP_LIBRARY';
+      count: QuantityExpr;
+      revealAll: boolean;
+      pickCount: number;
+      pickOptional: boolean;
+      pickFilter: LibraryCardFilter;
+      pickDestination: LibraryPickDestination;
+      entersTapped?: boolean;
+      revealPicked: boolean;
+      restDestination: LookTopRestDestination;
     }
   | { type: 'GAIN_CONTROL_TARGET'; untilEndOfTurn: boolean }
   | { type: 'TAP_TARGET' }
   | { type: 'UNTAP_TARGET' }
+  | {
+      type: 'CONDITIONAL';
+      condition: BoardCondition;
+      negate?: boolean;
+      effects: EffectAtom[];
+    }
   | { type: 'MANUAL_NOTE'; text: string };
 
 export interface ActivationCost {
@@ -239,6 +339,7 @@ export interface ActivationCost {
   discardCard?: boolean;
   removeCounter?: { counterType?: string; count: number };
   sorcerySpeedOnly?: boolean;
+  activationCondition?: BoardCondition;
 }
 
 export interface SpellMode {
@@ -265,6 +366,9 @@ export interface ParsedAbility {
     | 'spell_effect';
   rawText: string;
   keywords?: string[];
+  entersTappedUnless?: BoardCondition;
+  entersTappedIf?: BoardCondition;
+  condition?: BoardCondition;
   dynamicPtSource?: DynamicStatSource;
   anthem?: {
     power: number;
@@ -313,6 +417,8 @@ export interface CardInstance {
   wasKicked?: boolean;
   castFromFlashback?: boolean;
   isToken?: boolean;
+  /** True while this card is publicly known/revealed to both players in a hidden zone (hand or top of library). */
+  revealedToAll?: boolean;
 }
 
 export interface StackItem {
@@ -364,16 +470,60 @@ export interface CombatState {
   firstStrikeDealtIds?: string[];
 }
 
+export type RevealCardOutcome =
+  | 'hand'
+  | 'battlefield'
+  | 'graveyard'
+  | 'top_of_library'
+  | 'bottom_of_library'
+  | 'exile'
+  | 'revealed';
+
+export interface RevealEventCard {
+  instanceId: string;
+  card: AtomicCard;
+  outcome: RevealCardOutcome;
+}
+
+export interface RevealEvent {
+  id: string;
+  turn: number;
+  phase: TurnPhase;
+  playerId: 0 | 1;
+  playerName: string;
+  sourceName: string;
+  summary: string;
+  cards: RevealEventCard[];
+}
+
 export interface PendingChoice {
-  kind: 'scry' | 'discard' | 'mulligan_bottom' | 'search_library';
+  kind:
+    | 'scry'
+    | 'discard'
+    | 'mulligan_bottom'
+    | 'search_library'
+    | 'look_top_library';
   playerId: 0 | 1;
   count: number;
   cardIds: string[];
   prompt: string;
-  destination?: 'battlefield' | 'hand';
+  sourceName?: string;
+  destination?: LibraryPickDestination;
   entersTapped?: boolean;
   optionalFailToFind?: boolean;
   isCleanup?: boolean;
+  /** True when a library search reveals the selected card to both players (CR 701.19b). */
+  reveal?: boolean;
+  /** For look_top_library: true when all top N cards are revealed ("Reveal the top N cards..."). */
+  revealAll?: boolean;
+  /** For look_top_library: true when picked card(s) are revealed ("You may reveal a ... card"). */
+  revealPicked?: boolean;
+  /** Subset of cardIds matching pickFilter for look_top_library. */
+  eligibleCardIds?: string[];
+  pickCount?: number;
+  pickOptional?: boolean;
+  filterLabel?: string;
+  restDestination?: LookTopRestDestination;
 }
 
 export interface LogEntry {
@@ -393,6 +543,8 @@ export interface GameStats {
 
 export type GameMode = 'vs_ai' | 'tabletop_2p' | 'p2p_multiplayer';
 
+export type MatchFormat = 'bo1' | 'bo3';
+
 export interface GameState {
   mode: GameMode;
   turnNumber: number;
@@ -406,6 +558,8 @@ export interface GameState {
   winnerId: 0 | 1 | null;
   winReason: string | null;
   log: LogEntry[];
+  /** Shared history of revealed cards visible to both players. */
+  revealHistory: RevealEvent[];
   stats: GameStats;
   nextUid: number;
   openHands: boolean;
@@ -456,7 +610,11 @@ export type GameAction =
       bottomIds?: string[];
       discardIds?: string[];
       selectedCardId?: string | null;
+      pickedIds?: string[];
+      orderedRestIds?: string[];
     }
+  | { type: 'REVEAL_CARD'; playerId: 0 | 1; instanceId: string }
+  | { type: 'REVEAL_HAND'; playerId: 0 | 1 }
   | { type: 'PASS_BLOCKER_PRIORITY' }
   | { type: 'PASS_PRIORITY' }
   | { type: 'CONCEDE'; playerId: 0 | 1 }

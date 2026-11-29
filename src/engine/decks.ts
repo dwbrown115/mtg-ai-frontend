@@ -9,6 +9,7 @@ import {
   swapDecklistCard,
 } from './deckPresets';
 import { IKORIA_CARDS } from './ikoriaCards';
+import { LIBRARY_OPS_CARDS } from './libraryCards';
 import {
   loadPersistedCustomCards,
   upsertPersistedCustomCards,
@@ -40,6 +41,14 @@ for (const [cardName, printings] of Object.entries(rawAtomicData)) {
 // Register Ikoria: Lair of Behemoths & CR 122 counter showcase cards
 for (const ikoCard of IKORIA_CARDS) {
   runtimeCardRegistry.set(ikoCard.name.trim().toLowerCase(), ikoCard);
+}
+
+// Register iconic Look-at-Top / Reveal-Top / Reveal & Non-Reveal Search cards
+for (const libCard of LIBRARY_OPS_CARDS) {
+  const key = libCard.name.trim().toLowerCase();
+  if (!runtimeCardRegistry.has(key)) {
+    runtimeCardRegistry.set(key, libCard);
+  }
 }
 
 // Hydrate any user-created or Scryfall-imported cards stored in localStorage

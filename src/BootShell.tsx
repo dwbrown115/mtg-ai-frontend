@@ -8,7 +8,7 @@ import {
   saveActiveDeckPrefs,
   SavedDeck,
 } from './engine/localDeckStorage';
-import { GameMode } from './engine/types';
+import { GameMode, MatchFormat } from './engine/types';
 import { extractOfferFromSearch } from './p2p/p2pProtocol';
 
 const loadPlaytableApp = () => import('./App.tsx');
@@ -69,6 +69,16 @@ function resolveDecklistText(
   return prebuilt?.decklistText ?? PREBUILT_DECKS[fallbackIndex].decklistText;
 }
 
+function loadSavedMatchFormat(): MatchFormat {
+  try {
+    return localStorage.getItem('aetherforge.matchFormat') === 'bo3'
+      ? 'bo3'
+      : 'bo1';
+  } catch {
+    return 'bo1';
+  }
+}
+
 export const BootShell: React.FC = () => {
   const isAutostart = useMemo(() => {
     if (typeof window === 'undefined') return false;
@@ -85,6 +95,9 @@ export const BootShell: React.FC = () => {
 
   const [mode, setMode] = useState<GameMode>(() =>
     initialP2POffer ? 'p2p_multiplayer' : 'vs_ai'
+  );
+  const [matchFormat, setMatchFormat] = useState<MatchFormat>(() =>
+    loadSavedMatchFormat()
   );
   const [selectedDeck0Id, setSelectedDeck0Id] = useState<string>(() =>
     resolveValidDeckId(initialPrefs.selectedDeck0Id, savedDecks, 'boros_valor')
@@ -117,6 +130,15 @@ export const BootShell: React.FC = () => {
     );
     return countDecklistBreakdown(text);
   }, [selectedDeck1Id, savedDecks, initialPrefs.customDeck1Text]);
+
+  const handleChangeMatchFormat = (next: MatchFormat) => {
+    setMatchFormat(next);
+    try {
+      localStorage.setItem('aetherforge.matchFormat', next);
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   const handleSelectDeck0 = (id: string) => {
     setSelectedDeck0Id(id);
@@ -164,6 +186,8 @@ export const BootShell: React.FC = () => {
         <TitleScreen
           mode={mode}
           onChangeMode={setMode}
+          matchFormat={matchFormat}
+          onChangeMatchFormat={handleChangeMatchFormat}
           selectedDeck0Id={selectedDeck0Id}
           selectedDeck1Id={selectedDeck1Id}
           onSelectDeck0={handleSelectDeck0}
@@ -187,6 +211,7 @@ export const BootShell: React.FC = () => {
     <Suspense fallback={<PlaytableLoadingScreen />}>
       <LazyPlaytableApp
         initialMode={mode}
+        initialMatchFormat={matchFormat}
         initialDeck0Id={selectedDeck0Id}
         initialDeck1Id={selectedDeck1Id}
         initialEntry={entry}

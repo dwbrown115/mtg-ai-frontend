@@ -1,8 +1,14 @@
 import keywordsJson from '../../jsonFiles/Keywords.json';
+import { parseBoardCondition } from './conditions';
 import {
   IKORIA_CRYSTALLINE_GIANT_COUNTERS,
   normalizeCounterType,
 } from './counters';
+import {
+  parseLookTopBlock,
+  parseSearchLibraryBlock,
+  splitOracleSentences,
+} from './libraryOps';
 import { FIVE_COLORS } from './mana';
 import {
   ActivationCost,
@@ -362,9 +368,36 @@ export function parseEffectClauses(effectText: string): EffectAtom[] {
 
   const cleanedText = effectText.replace(/\.\s*Round down each time\.?/gi, '');
 
-  const fragments = cleanedText
-    .split(
-      /\.\s+|\s+and\s+(?=put\b|remove\b|tap\b|untap\b|proliferate\b|you\b|each opponent\b|draw\b|create\b|scry\b|it deals\b|~ deals\b)|,?\s+then\s+(?!shuffle)/i
+  // Pre-detect multi-sentence "Look at / Reveal the top N cards of your library..." blocks
+  // (e.g., Ancient Stirrings, Malevolent Rumble, Impulse, Anticipate, Stock Up, Collected Company)
+  const lookTopParsed = parseLookTopBlock(cleanedText);
+  if (lookTopParsed) {
+    effects.push(lookTopParsed.effect);
+    if (lookTopParsed.remainingText.trim().length > 0) {
+      effects.push(...parseEffectClauses(lookTopParsed.remainingText));
+    }
+    return effects;
+  }
+
+  // Pre-detect multi-sentence "Search your library for ..." blocks (Reveal-type vs Non-Reveal-type)
+  // (e.g., Demonic Tutor, Diabolic Tutor, Vampiric Tutor, Eladamri's Call, Sylvan Scrying, Worldly Tutor)
+  const searchLibParsed = parseSearchLibraryBlock(cleanedText);
+  if (searchLibParsed) {
+    effects.push(searchLibParsed.effect);
+    if (searchLibParsed.remainingText.trim().length > 0) {
+      effects.push(...parseEffectClauses(searchLibParsed.remainingText));
+    }
+    return effects;
+  }
+
+  const rawSentences = splitOracleSentences(cleanedText);
+  const fragments = rawSentences
+    .flatMap((sentence) =>
+      sentence.includes('"')
+        ? [sentence]
+        : sentence.split(
+            /\s+and\s+(?=put\b|remove\b|tap\b|untap\b|proliferate\b|you\b|each opponent\b|draw\b|create\b|scry\b|it deals\b|~ deals\b)|,?\s+then\s+(?!shuffle)/i
+          )
     )
     .map((s) => s.replace(/\.$/, '').trim())
     .filter(
@@ -375,6 +408,41 @@ export function parseEffectClauses(effectText: string): EffectAtom[] {
 
   for (const frag of fragments) {
     const lower = frag.toLowerCase();
+
+    // 0. Leading boardstate conditional clause:
+    //    "If you control a Forest, draw a card" / "Unless you control an artifact, ..."
+    const leadingIfMatch = frag.match(/^if\s+([^,]+),\s*(.+)$/i);
+    if (leadingIfMatch && !/was\s+kicked/i.test(leadingIfMatch[1])) {
+      const cond = parseBoardCondition(leadingIfMatch[1]);
+      if (cond) {
+        const inner = parseEffectClauses(leadingIfMatch[2]);
+        if (inner.length > 0) {
+          effects.push({
+            type: 'CONDITIONAL',
+            condition: cond,
+            effects: inner,
+          });
+          continue;
+        }
+      }
+    }
+
+    const leadingUnlessMatch = frag.match(/^unless\s+([^,]+),\s*(.+)$/i);
+    if (leadingUnlessMatch) {
+      const cond = parseBoardCondition(leadingUnlessMatch[1]);
+      if (cond) {
+        const inner = parseEffectClauses(leadingUnlessMatch[2]);
+        if (inner.length > 0) {
+          effects.push({
+            type: 'CONDITIONAL',
+            condition: cond,
+            negate: true,
+            effects: inner,
+          });
+          continue;
+        }
+      }
+    }
 
     // 1. Mana production:
     // - "Add three mana of any one color" / "Add one mana of any color"
@@ -408,7 +476,9 @@ export function parseEffectClauses(effectText: string): EffectAtom[] {
       }
 
       if (lower.includes(' or ')) {
-        const parts = frag.replace(/^add\s+/i, '').split(/\s+or\s+/i);
+        const parts = frag
+          .replace(/^add\s+/i, '')
+          .split(/,\s*or\s+|\s+or\s+|,\s*/i);
         const options: ManaColor[][] = [];
         for (const p of parts) {
           const syms = Array.from(p.matchAll(/\{([WUBRGC])\}/gi)).map(
@@ -491,26 +561,13 @@ export function parseEffectClauses(effectText: string): EffectAtom[] {
       continue;
     }
 
-    // 8. Search library (basic land fetch, creature tutor, artifact/enchantment tutor, or unrestricted tutor)
+    // 8. Fallback Search library (in case inside a conditional clause)
     if (/search (?:your|their) library for/i.test(lower)) {
-      const entersTapped = lower.includes('tapped');
-      const toBoard = lower.includes('onto the battlefield');
-      let filter: 'basic_land' | 'creature' | 'artifact_or_enchantment' | 'any' =
-        'any';
-      if (lower.includes('basic land')) {
-        filter = 'basic_land';
-      } else if (lower.includes('artifact or enchantment')) {
-        filter = 'artifact_or_enchantment';
-      } else if (lower.includes('creature card')) {
-        filter = 'creature';
+      const parsed = parseSearchLibraryBlock(frag);
+      if (parsed) {
+        effects.push(parsed.effect);
+        continue;
       }
-      effects.push({
-        type: 'SEARCH_LIBRARY',
-        filter,
-        destination: toBoard ? 'battlefield' : 'hand',
-        entersTapped,
-      });
-      continue;
     }
 
     // 8b. Gain control of target creature/permanent (e.g. Act of Treason)
@@ -522,9 +579,9 @@ export function parseEffectClauses(effectText: string): EffectAtom[] {
       continue;
     }
 
-    // 9. Create creature tokens (including "Its controller creates...")
+    // 9. Create creature tokens (including "Its controller creates..." and quoted abilities like Eldrazi Spawn)
     const tokenMatch = frag.match(
-      /(its controller\s+)?creates?\s+(a|an|one|two|three|four|five|x|\d+)\s+(\d+)\/(\d+)\s+([a-z\s]+?)\s+creature\s+tokens?(?:\s+with\s+([a-z,\s]+))?/i
+      /(its controller\s+)?creates?\s+(a|an|one|two|three|four|five|x|\d+)\s+(\d+)\/(\d+)\s+([a-z\s]+?)\s+creature\s+tokens?(?:\s+with\s+(?:"([^"]+)"|([a-z,\s]+)))?/i
     );
     if (tokenMatch) {
       const recipient = tokenMatch[1] ? 'target_controller' : 'controller';
@@ -542,8 +599,9 @@ export function parseEffectClauses(effectText: string): EffectAtom[] {
           subtypes.push(w.charAt(0).toUpperCase() + w.slice(1));
         }
       }
-      const kwRaw = tokenMatch[6]
-        ? tokenMatch[6]
+      const quotedAbilityText = tokenMatch[6]?.trim();
+      const kwRaw = tokenMatch[7]
+        ? tokenMatch[7]
             .split(/,|and/i)
             .map((k) => k.trim())
             .filter(Boolean)
@@ -561,6 +619,7 @@ export function parseEffectClauses(effectText: string): EffectAtom[] {
         types: ['Creature'],
         keywords: kwRaw.map((k) => k.charAt(0).toUpperCase() + k.slice(1)),
         recipient,
+        ...(quotedAbilityText ? { text: quotedAbilityText } : {}),
       });
       continue;
     }
@@ -1037,6 +1096,7 @@ function parseTriggerHeader(
   line: string
 ): { trigger: TriggerEvent; effectBody: string } | null {
   const stripped = line.replace(/^[A-Za-z'\s]+\s+—\s+/, '');
+  const selfRef = '(?:~|this\\s+(?:land|creature|artifact|enchantment|permanent|planeswalker|card))';
 
   const patterns: Array<{ regex: RegExp; trigger: TriggerEvent }> = [
     {
@@ -1044,11 +1104,11 @@ function parseTriggerHeader(
       trigger: 'ON_CAST_SELF',
     },
     {
-      regex: /^(?:when|whenever)\s+~\s+enters(?:\s+the\s+battlefield)?,\s*(.+)$/i,
+      regex: new RegExp(`^(?:when|whenever)\\s+${selfRef}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*(.+)$`, 'i'),
       trigger: 'ON_ETB',
     },
     {
-      regex: /^when\s+you\s+cycle\s+~,\s*(.+)$/i,
+      regex: new RegExp(`^when\\s+you\\s+cycle\\s+${selfRef},\\s*(.+)$`, 'i'),
       trigger: 'ON_CYCLE_SELF',
     },
     {
@@ -1066,26 +1126,30 @@ function parseTriggerHeader(
       trigger: 'ON_BEGIN_COMBAT',
     },
     {
-      regex:
-        /^when\s+~\s+is\s+put\s+into\s+a\s+graveyard\s+from\s+the\s+battlefield,\s*(.+)$/i,
+      regex: new RegExp(
+        `^when\\s+${selfRef}\\s+is\\s+put\\s+into\\s+a\\s+graveyard\\s+from\\s+the\\s+battlefield,\\s*(.+)$`,
+        'i'
+      ),
       trigger: 'ON_LEAVE_TO_GRAVEYARD',
     },
     {
       regex:
-        /^whenever\s+(?:~\s+or\s+)?another\s+creature\s+dies,\s*(.+)$/i,
+        /^whenever\s+(?:(?:~|this\s+creature)\s+or\s+)?another\s+creature\s+dies,\s*(.+)$/i,
       trigger: 'ON_ANY_CREATURE_DIES',
     },
     {
-      regex: /^(?:when|whenever)\s+~\s+dies,\s*(.+)$/i,
+      regex: new RegExp(`^(?:when|whenever)\\s+${selfRef}\\s+dies,\\s*(.+)$`, 'i'),
       trigger: 'ON_DIES',
     },
     {
-      regex: /^whenever\s+~\s+attacks,\s*(.+)$/i,
+      regex: new RegExp(`^whenever\\s+${selfRef}\\s+attacks,\\s*(.+)$`, 'i'),
       trigger: 'ON_ATTACK',
     },
     {
-      regex:
-        /^whenever\s+~\s+deals\s+(?:combat\s+)?damage\s+to\s+(?:a\s+player|an\s+opponent),\s*(.+)$/i,
+      regex: new RegExp(
+        `^whenever\\s+${selfRef}\\s+deals\\s+(?:combat\\s+)?damage\\s+to\\s+(?:a\\s+player|an\\s+opponent),\\s*(.+)$`,
+        'i'
+      ),
       trigger: 'ON_COMBAT_DAMAGE_PLAYER',
     },
     {
@@ -1419,10 +1483,10 @@ export function parseCardOracle(card: AtomicCard): ParsedAbility[] {
 
     // 6. Enters with counters (P/T, keyword, shield, stun, charge, lore, named counters)
     const entersCountersMatch = line.match(
-      /^(?:if\s+~\s+was\s+kicked,\s+(?:it|~)|~)\s+enters(?:\s+the\s+battlefield)?\s+with\s+(x|a|an|one|two|three|four|five|\d+)\s+([+-]\d+\/[+-]\d+|[a-z]+(?:\s+[a-z]+)?)\s+counters?\s+on\s+it\.?$/i
+      /^(?:if\s+(?:~|this\s+(?:creature|permanent|artifact|enchantment|land))\s+was\s+kicked,\s+(?:it|~|this\s+(?:creature|permanent|artifact|enchantment|land))|~|this\s+(?:creature|permanent|artifact|enchantment|land))\s+enters(?:\s+the\s+battlefield)?\s+with\s+(x|a|an|one|two|three|four|five|\d+)\s+([+-]\d+\/[+-]\d+|[a-z]+(?:\s+[a-z]+)?)\s+counters?\s+on\s+it\.?$/i
     );
     if (entersCountersMatch) {
-      const onlyIfKicked = /^if\s+~\s+was\s+kicked/i.test(line);
+      const onlyIfKicked = /^if\s+/i.test(line);
       const count = parseQuantityExpr(entersCountersMatch[1], 1);
       abilities.push({
         id: nextId(),
@@ -1441,12 +1505,41 @@ export function parseCardOracle(card: AtomicCard): ParsedAbility[] {
       continue;
     }
 
-    // 7. Enters tapped
-    if (/^~\s+enters(?:\s+the\s+battlefield)?\s+tapped/i.test(line)) {
+    // 7. Enters tapped (unconditional, checklands, fastlands, slowlands, tangolands, reveal lands, modern "This land enters tapped unless...")
+    const revealTappedMatch = line.match(
+      /^as\s+(?:~|this\s+land)\s+enters(?:\s+the\s+battlefield)?,\s*you\s+may\s+reveal\s+(.+?)\s+from\s+your\s+hand\.\s*if\s+you\s+don't,\s*(?:~|this\s+land|it)\s+enters(?:\s+the\s+battlefield)?\s+tapped\.?$/i
+    );
+    if (revealTappedMatch) {
+      const revealCond = parseBoardCondition(
+        `you reveal ${revealTappedMatch[1]} from your hand`
+      );
       abilities.push({
         id: nextId(),
         kind: 'enters_tapped',
         rawText: line,
+        ...(revealCond ? { entersTappedUnless: revealCond } : {}),
+        effects: [],
+      });
+      continue;
+    }
+
+    const entersTappedMatch = line.match(
+      /^(?:~|this\s+(?:land|creature|artifact|enchantment|permanent|planeswalker|card))\s+enters(?:\s+the\s+battlefield)?\s+tapped(?:\s+(unless|if)\s+(.+?))?\.?$/i
+    );
+    if (entersTappedMatch) {
+      const qualifier = entersTappedMatch[1]?.toLowerCase();
+      const condText = entersTappedMatch[2]?.trim();
+      const parsedCond = condText ? parseBoardCondition(condText) : null;
+      abilities.push({
+        id: nextId(),
+        kind: 'enters_tapped',
+        rawText: line,
+        ...(qualifier === 'unless' && parsedCond
+          ? { entersTappedUnless: parsedCond }
+          : {}),
+        ...(qualifier === 'if' && parsedCond
+          ? { entersTappedIf: parsedCond }
+          : {}),
         effects: [],
       });
       continue;
@@ -1480,16 +1573,27 @@ export function parseCardOracle(card: AtomicCard): ParsedAbility[] {
       continue;
     }
 
-    // 9. Triggered ability
+    // 9. Triggered ability (with CR 603.4 intervening-if support)
     const trig = parseTriggerHeader(line);
     if (trig) {
-      const effects = parseEffectClauses(trig.effectBody);
+      let body = trig.effectBody;
+      let condition: ReturnType<typeof parseBoardCondition> = null;
+      const interveningIf = body.match(/^if\s+([^,]+),\s*(.+)$/i);
+      if (interveningIf && !/was\s+kicked/i.test(interveningIf[1])) {
+        const parsedIf = parseBoardCondition(interveningIf[1]);
+        if (parsedIf) {
+          condition = parsedIf;
+          body = interveningIf[2].trim();
+        }
+      }
+      const effects = parseEffectClauses(body);
       abilities.push({
         id: nextId(),
         kind: 'triggered',
         trigger: trig.trigger,
         rawText: line,
-        targets: inferTargetRequirements(trig.effectBody),
+        ...(condition ? { condition } : {}),
+        targets: inferTargetRequirements(body),
         effects,
       });
       continue;
@@ -1498,16 +1602,38 @@ export function parseCardOracle(card: AtomicCard): ParsedAbility[] {
     // 10. Activated or Mana or Loyalty ability ("<Cost>: <Effect>")
     const colonIdx = line.indexOf(':');
     if (colonIdx > 0) {
-      const costRaw = line.slice(0, colonIdx).trim();
-      const effectRaw = line.slice(colonIdx + 1).trim();
+      const costRaw = line
+        .slice(0, colonIdx)
+        .replace(/^[A-Za-z][A-Za-z0-9'\s-]{0,24}\s+—\s+/, '')
+        .trim();
+      let effectRaw = line.slice(colonIdx + 1).trim();
       const cost = parseCostPart(costRaw);
+
+      if (/\bactivate\s+only\s+as\s+a\s+sorcery\.?/i.test(effectRaw)) {
+        cost.sorcerySpeedOnly = true;
+        effectRaw = effectRaw
+          .replace(/\bactivate\s+only\s+as\s+a\s+sorcery\.?/gi, '')
+          .trim();
+      }
+      const activateOnlyIfMatch = effectRaw.match(
+        /\bactivate\s+only\s+if\s+([^.]+)\.?/i
+      );
+      if (activateOnlyIfMatch) {
+        const actCond = parseBoardCondition(activateOnlyIfMatch[1]);
+        if (actCond) {
+          cost.activationCondition = actCond;
+        }
+        effectRaw = effectRaw.replace(activateOnlyIfMatch[0], '').trim();
+      }
+
       const effects = parseEffectClauses(effectRaw);
       const targets = inferTargetRequirements(effectRaw);
       const isManaAbility =
         effects.length > 0 &&
         effects.every((e) => e.type === 'ADD_MANA') &&
         targets.length === 0 &&
-        cost.loyaltyDelta === undefined;
+        cost.loyaltyDelta === undefined &&
+        !cost.activationCondition;
 
       abilities.push({
         id: nextId(),
@@ -1583,10 +1709,17 @@ export function parseCardOracle(card: AtomicCard): ParsedAbility[] {
       if (c) subtypeColors.push([c]);
     }
     if (subtypeColors.length > 0) {
+      const formattedSyms = subtypeColors.map((c) => `{${c[0]}}`);
+      const manaListText =
+        formattedSyms.length === 1
+          ? formattedSyms[0]
+          : formattedSyms.length === 2
+          ? `${formattedSyms[0]} or ${formattedSyms[1]}`
+          : `${formattedSyms.slice(0, -1).join(', ')}, or ${formattedSyms[formattedSyms.length - 1]}`;
       abilities.push({
         id: nextId(),
         kind: 'mana',
-        rawText: `{T}: Add ${subtypeColors.map((c) => `{${c[0]}}`).join(' or ')}.`,
+        rawText: `{T}: Add ${manaListText}.`,
         cost: { tapSelf: true },
         effects: [{ type: 'ADD_MANA', options: subtypeColors }],
       });

@@ -1,3 +1,4 @@
+import { doesPermanentEnterTapped } from './conditions';
 import {
   canActivatePermanentAbility,
   canCreatureAttack,
@@ -594,12 +595,8 @@ export function computeNextBotAction(
       );
       if (playableLands.length > 0) {
         playableLands.sort((a, b) => {
-          const aTapped = a.parsedAbilities.some((x) => x.kind === 'enters_tapped')
-            ? 1
-            : 0;
-          const bTapped = b.parsedAbilities.some((x) => x.kind === 'enters_tapped')
-            ? 1
-            : 0;
+          const aTapped = doesPermanentEnterTapped(state, a) ? 1 : 0;
+          const bTapped = doesPermanentEnterTapped(state, b) ? 1 : 0;
           return aTapped - bTapped;
         });
         return {

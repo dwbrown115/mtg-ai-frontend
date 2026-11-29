@@ -22,8 +22,9 @@ import {
   getValidTargets,
 } from './gameEngine';
 import { IKORIA_CARDS } from './ikoriaCards';
+import { computeMaxAffordableX, planManaPayment } from './mana';
 import { parseCardOracle } from './oracleParser';
-import { CardInstance, GameState } from './types';
+import { AtomicCard, CardInstance, GameState } from './types';
 
 function makeTestState(): GameState {
   const forest = findCardByName('Forest')!;
@@ -735,3 +736,84 @@ test("Vivien, Monsters' Advocate +1 loyalty ability creates a 3/3 Beast token wi
     getEffectiveStats(beastToken, state).keywords.includes('Vigilance')
   );
 });
+
+test('Triomes and comma-separated mana abilities parse into distinct single-mana options (not combined pairs)', () => {
+  const triomeCard = findCardByName('Indatha Triome')!;
+  assert.ok(triomeCard, 'Indatha Triome must exist in card catalog');
+
+  const parsed = parseCardOracle(triomeCard);
+  const manaAb = parsed.find((a) => a.kind === 'mana');
+  assert.ok(manaAb, 'Indatha Triome must have a mana ability');
+  const addMana = manaAb.effects.find((e) => e.type === 'ADD_MANA');
+  assert.ok(addMana && addMana.type === 'ADD_MANA');
+  assert.deepEqual(addMana.options, [['W'], ['B'], ['G']]);
+
+  // Verify activating each of the 3 options yields exactly 1 mana of that color
+  const expectedColors: Array<'W' | 'B' | 'G'> = ['W', 'B', 'G'];
+  for (let idx = 0; idx < expectedColors.length; idx++) {
+    let state = makeTestState();
+    state.players[0].battlefield = [];
+    state.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    const triome = makeInst('Indatha Triome', 0, `tri_${idx}`);
+    triome.tapped = false;
+    state.players[0].battlefield.push(triome);
+
+    // Untapped Indatha Triome must only supply 1 total mana (not 2!)
+    assert.equal(computeMaxAffordableX('{X}', state.players[0]), 1);
+    assert.equal(planManaPayment('{W}{B}', state.players[0]).playable, false);
+    assert.equal(
+      planManaPayment(`{${expectedColors[idx]}}`, state.players[0]).playable,
+      true
+    );
+
+    state = applyGameAction(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 0,
+      instanceId: triome.instanceId,
+      abilityId: manaAb.id,
+      manaChoiceIndex: idx,
+    });
+    const pool = state.players[0].manaPool;
+    const totalPool = pool.W + pool.U + pool.B + pool.R + pool.G + pool.C;
+    assert.equal(totalPool, 1, 'Tapping Indatha Triome must add exactly 1 mana');
+    assert.equal(pool[expectedColors[idx]], 1);
+  }
+
+  // Also verify 5-color comma list, filter lands, and bouncelands
+  const mkLand = (name: string, text: string): AtomicCard => ({
+    name,
+    manaCost: '',
+    manaValue: 0,
+    colors: [],
+    colorIdentity: [],
+    type: 'Land',
+    types: ['Land'],
+    subtypes: [],
+    supertypes: [],
+    text,
+    keywords: [],
+  });
+
+  const fiveColor = parseCardOracle(
+    mkLand('Five-Color Spire', '{T}: Add {W}, {U}, {B}, {R}, or {G}.')
+  ).find((a) => a.kind === 'mana')!.effects[0];
+  assert.ok(fiveColor.type === 'ADD_MANA');
+  assert.deepEqual(fiveColor.options, [['W'], ['U'], ['B'], ['R'], ['G']]);
+
+  const filterLand = parseCardOracle(
+    mkLand('Fetid Heath', '{W/B}, {T}: Add {W}{W}, {W}{B}, or {B}{B}.')
+  ).find((a) => a.kind === 'mana')!.effects[0];
+  assert.ok(filterLand.type === 'ADD_MANA');
+  assert.deepEqual(filterLand.options, [
+    ['W', 'W'],
+    ['W', 'B'],
+    ['B', 'B'],
+  ]);
+
+  const bounceLand = parseCardOracle(
+    mkLand('Golgari Rot Farm', '{T}: Add {B}{G}.')
+  ).find((a) => a.kind === 'mana')!.effects[0];
+  assert.ok(bounceLand.type === 'ADD_MANA');
+  assert.deepEqual(bounceLand.options, [['B', 'G']]);
+});
+

@@ -16,7 +16,9 @@ import {
   GraveyardTargetModal,
 } from './components/CastOptionsModal';
 import { ManaSymbol } from './components/ManaSymbol';
+import { MatchSideboardModal } from './components/MatchSideboardModal';
 import { P2PLobbyModal } from './components/P2PLobbyModal';
+import { RevealedCardsModal } from './components/RevealedCardsModal';
 import { PendingChoiceModal, StatusModal } from './components/StatusModal';
 import { TitleScreen } from './components/TitleScreen';
 import { classifyViewport, ViewportMetrics } from './utils/battlefieldLayout';
@@ -64,6 +66,17 @@ import {
   PlayabilityResult,
 } from './engine/gameEngine';
 import { MANA_COLORS } from './engine/mana';
+import {
+  advanceToNextGame,
+  applySideboardSwapInSeries,
+  createMatchSeries,
+  markSeatSideboardReady,
+  MatchSeriesState,
+  recordGameResult,
+  restoreGame1Decklist,
+  setNextStarterInSeries,
+  setSeatDecklistInSeries,
+} from './engine/matchSeries';
 import { sfx } from './engine/sound';
 import {
   AtomicCard,
@@ -72,6 +85,7 @@ import {
   GameMode,
   GameState,
   ManaColor,
+  MatchFormat,
   ParsedAbility,
   TargetRequirement,
   TurnPhase,
@@ -138,6 +152,7 @@ const PHASE_LABELS: Record<TurnPhase, string> = {
 
 export interface AppProps {
   initialMode?: GameMode;
+  initialMatchFormat?: MatchFormat;
   initialDeck0Id?: string;
   initialDeck1Id?: string;
   initialEntry?: 'title' | 'playing' | 'workshop' | 'autostart' | 'p2p_lobby';
@@ -146,6 +161,7 @@ export interface AppProps {
 
 export function App({
   initialMode = 'vs_ai',
+  initialMatchFormat,
   initialDeck0Id = 'boros_valor',
   initialDeck1Id = 'simic_horizon',
   initialEntry,
@@ -164,6 +180,24 @@ export function App({
   const [registryVersion, setRegistryVersion] = useState(0);
 
   const [mode, setMode] = useState<GameMode>(initialMode);
+  const [matchFormat, setMatchFormat] = useState<MatchFormat>(() => {
+    if (initialMatchFormat) return initialMatchFormat;
+    try {
+      return localStorage.getItem('aetherforge.matchFormat') === 'bo3'
+        ? 'bo3'
+        : 'bo1';
+    } catch {
+      return 'bo1';
+    }
+  });
+  const handleChangeMatchFormat = useCallback((next: MatchFormat) => {
+    setMatchFormat(next);
+    try {
+      localStorage.setItem('aetherforge.matchFormat', next);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
   const [selectedDeck0Id, setSelectedDeck0Id] = useState<string>(() => {
     const candidate = initialDeck0Id || initialPrefs.selectedDeck0Id;
     if (
@@ -330,6 +364,16 @@ export function App({
       sideboard1: deck1Sideboard,
     })
   );
+  const [matchSeries, setMatchSeries] = useState<MatchSeriesState | null>(() =>
+    isAutostart || initialEntry === 'playing'
+      ? createMatchSeries(matchFormat, activeDeck0Text, activeDeck1Text, 0)
+      : null
+  );
+  const [showMatchSideboard, setShowMatchSideboard] = useState<boolean>(false);
+  const matchSeriesRef = useRef<MatchSeriesState | null>(matchSeries);
+  matchSeriesRef.current = matchSeries;
+  const matchFormatRef = useRef<MatchFormat>(matchFormat);
+  matchFormatRef.current = matchFormat;
 
   const [muted, setMuted] = useState(false);
   const [playmatErr, setPlaymatErr] = useState(false);
@@ -352,6 +396,11 @@ export function App({
     zone: 'graveyard' | 'exile' | 'library' | 'sideboard' | 'tokens';
   } | null>(null);
   const [showLogDrawer, setShowLogDrawer] = useState(false);
+  const [revealedModalOpen, setRevealedModalOpen] = useState(false);
+  const [liveRevealBannerId, setLiveRevealBannerId] = useState<string | null>(
+    null
+  );
+  const lastSeenRevealIdRef = useRef<string | null>(null);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const [activeSeatView, setActiveSeatView] = useState<0 | 1>(0);
 
@@ -386,6 +435,24 @@ export function App({
   const p2pToastTimerRef = useRef<number | null>(null);
   const screenRef = useRef<AppScreenState>(screen);
   screenRef.current = screen;
+
+  const latestRevealEvent = gameState.revealHistory?.[0] ?? null;
+  useEffect(() => {
+    const newestId = latestRevealEvent?.id ?? null;
+    if (!newestId) {
+      lastSeenRevealIdRef.current = null;
+      setLiveRevealBannerId(null);
+      return;
+    }
+    if (newestId !== lastSeenRevealIdRef.current) {
+      lastSeenRevealIdRef.current = newestId;
+      setLiveRevealBannerId(newestId);
+      const timer = window.setTimeout(() => {
+        setLiveRevealBannerId((curr) => (curr === newestId ? null : curr));
+      }, 9000);
+      return () => window.clearTimeout(timer);
+    }
+  }, [latestRevealEvent?.id]);
 
   const activeDeck0DisplayName = useMemo(() => {
     if (selectedDeck0Id === 'custom') return 'Custom Working Draft';
@@ -529,8 +596,27 @@ export function App({
     });
   }, []);
 
+  const broadcastHostSeries = useCallback((series: MatchSeriesState) => {
+    const peer = p2pPeerRef.current;
+    if (!peer || !peer.isOpen() || p2pRoleRef.current !== 'host') return;
+    peer.send({
+      type: 'series_sync',
+      format: series.format,
+      gameNumber: series.gameNumber,
+      wins: series.wins,
+      lastGameLoserId: series.lastGameLoserId,
+      nextStartingPlayerId: series.nextStartingPlayerId,
+      matchWinnerId: series.matchWinnerId,
+      inSideboarding: series.inSideboarding,
+      sideboardReady: series.sideboardReady,
+    });
+  }, []);
+
   const startHostP2PMatch = useCallback(
-    (guestSubmission: P2PDeckSubmission) => {
+    (
+      guestSubmission: P2PDeckSubmission,
+      options?: { existingSeries?: MatchSeriesState }
+    ) => {
       if (guestSubmission.customCards?.length) {
         for (const c of guestSubmission.customCards) {
           registerCustomCard(c);
@@ -539,8 +625,14 @@ export function App({
       }
 
       const hostLocal = p2pLocalDeckRef.current;
-      const hostParsed = parseDecklistText(hostLocal.decklistText);
-      const guestParsed = parseDecklistText(guestSubmission.decklistText);
+      const hostDeckText =
+        options?.existingSeries?.activeDecklists[0] ?? hostLocal.decklistText;
+      const guestDeckText =
+        options?.existingSeries?.activeDecklists[1] ??
+        guestSubmission.decklistText;
+
+      const hostParsed = parseDecklistText(hostDeckText);
+      const guestParsed = parseDecklistText(guestDeckText);
 
       const d0 =
         hostParsed.mainboard.length > 0
@@ -555,11 +647,21 @@ export function App({
         mode: 'p2p_multiplayer',
         openHands: false,
         skipMulligan: false,
+        startingPlayerId: options?.existingSeries?.nextStartingPlayerId,
         player0Name: hostLocal.playerName || 'Host',
         player1Name: guestSubmission.playerName || 'Guest',
         sideboard0: hostParsed.sideboard,
         sideboard1: guestParsed.sideboard,
       });
+
+      const nextSeries =
+        options?.existingSeries ??
+        createMatchSeries(
+          matchFormatRef.current,
+          hostLocal.decklistText,
+          guestSubmission.decklistText,
+          fresh.activePlayerId
+        );
 
       undoStackRef.current = [];
       setUndoCount(0);
@@ -574,14 +676,18 @@ export function App({
       setMobilePhaseStopsOpen(false);
       setActiveSeatView(0);
       setP2pLobbyOpen(false);
+      setShowMatchSideboard(false);
+      matchSeriesRef.current = nextSeries;
+      setMatchSeries(nextSeries);
       gameStateRef.current = fresh;
       setGameState(fresh);
       document.body.dataset.state = 'playing';
       setScreen('playing');
       sfx.playCardDraw();
       broadcastHostState(fresh, 'match_start');
+      broadcastHostSeries(nextSeries);
     },
-    [broadcastHostState]
+    [broadcastHostSeries, broadcastHostState]
   );
 
   const ensureP2PPeer = useCallback((): P2PPeerConnection => {
@@ -603,6 +709,7 @@ export function App({
                 decklistText: local.decklistText,
                 customCards: loadPersistedCustomCards(),
               },
+              matchFormat: matchFormatRef.current,
             });
           }
         } else if (nextStatus === 'disconnected') {
@@ -622,6 +729,70 @@ export function App({
           return;
         }
 
+        if (msg.type === 'series_sync' && p2pRoleRef.current === 'guest') {
+          const prev = matchSeriesRef.current;
+          const guestLocalDeck = p2pLocalDeckRef.current.decklistText;
+          const isNewSeries =
+            !prev ||
+            (msg.gameNumber === 1 &&
+              msg.wins[0] === 0 &&
+              msg.wins[1] === 0 &&
+              !msg.inSideboarding);
+          const originalDecklists: [string, string] = isNewSeries
+            ? ['', guestLocalDeck]
+            : prev.originalDecklists;
+          const activeDecklists: [string, string] = isNewSeries
+            ? ['', guestLocalDeck]
+            : prev.activeDecklists;
+          const synced: MatchSeriesState = {
+            format: msg.format,
+            gameNumber: msg.gameNumber,
+            wins: msg.wins,
+            gameWinners: prev?.gameWinners ?? [],
+            lastGameLoserId: msg.lastGameLoserId,
+            nextStartingPlayerId: msg.nextStartingPlayerId,
+            matchWinnerId: msg.matchWinnerId,
+            inSideboarding: msg.inSideboarding,
+            originalDecklists,
+            activeDecklists,
+            sideboardReady: msg.sideboardReady,
+          };
+          matchSeriesRef.current = synced;
+          setMatchSeries(synced);
+          if (!msg.inSideboarding) {
+            setShowMatchSideboard(false);
+          }
+          return;
+        }
+
+        if (msg.type === 'sideboard_ready' && p2pRoleRef.current === 'host') {
+          p2pRemoteSubmissionRef.current = msg.submission;
+          const cur = matchSeriesRef.current;
+          if (!cur) return;
+          let updated = setSeatDecklistInSeries(
+            cur,
+            1,
+            msg.submission.decklistText
+          );
+          if (
+            msg.chosenStarter !== undefined &&
+            cur.lastGameLoserId === 1
+          ) {
+            updated = setNextStarterInSeries(updated, msg.chosenStarter);
+          }
+          updated = markSeatSideboardReady(updated, 1, true);
+          matchSeriesRef.current = updated;
+          setMatchSeries(updated);
+          broadcastHostSeries(updated);
+          if (updated.sideboardReady[0] && updated.sideboardReady[1]) {
+            const nextSeries = advanceToNextGame(updated);
+            startHostP2PMatch(msg.submission, { existingSeries: nextSeries });
+          } else {
+            showP2PToast('Opponent finished sideboarding — waiting for you.');
+          }
+          return;
+        }
+
         if (msg.type === 'state_sync' && p2pRoleRef.current === 'guest') {
           if (!shouldApplySyncedState(p2pLastAppliedSeqRef.current, msg.seq)) {
             return;
@@ -635,6 +806,7 @@ export function App({
           gameStateRef.current = msg.state;
           setGameState(msg.state);
           if (msg.state.winnerId === null && screenRef.current !== 'playing') {
+            setShowMatchSideboard(false);
             document.body.dataset.state = 'playing';
             setScreen('playing');
             sfx.playCardDraw();
@@ -693,7 +865,7 @@ export function App({
     });
     p2pPeerRef.current = peer;
     return peer;
-  }, [broadcastHostState, showP2PToast, startHostP2PMatch]);
+  }, [broadcastHostSeries, broadcastHostState, showP2PToast, startHostP2PMatch]);
 
   const resetP2PSession = useCallback(() => {
     p2pPeerRef.current?.close(true);
@@ -707,6 +879,7 @@ export function App({
     setP2pHostOfferCode('');
     setP2pGuestAnswerCode('');
     setP2pRemotePreview(null);
+    setShowMatchSideboard(false);
   }, []);
 
   useEffect(() => {
@@ -790,26 +963,62 @@ export function App({
   );
 
   const startNewMatch = useCallback(
-    (skipMull = false) => {
-      if (mode === 'p2p_multiplayer') {
+    (
+      skipMull = false,
+      options?: { continueSeries?: MatchSeriesState }
+    ) => {
+      if (mode === 'p2p_multiplayer' && !options?.continueSeries) {
         setP2pLobbyOpen(true);
         return;
       }
-      const d0 =
-        deck0Cards.length > 0
-          ? deck0Cards
-          : parseDecklistText(PREBUILT_DECKS[0].decklistText).cards;
-      const d1 =
-        deck1Cards.length > 0
-          ? deck1Cards
-          : parseDecklistText(PREBUILT_DECKS[1].decklistText).cards;
+
+      let d0 = deck0Cards;
+      let sb0 = deck0Sideboard;
+      let d1 = deck1Cards;
+      let sb1 = deck1Sideboard;
+
+      if (options?.continueSeries) {
+        const p0 = parseDecklistText(options.continueSeries.activeDecklists[0]);
+        const p1 = parseDecklistText(options.continueSeries.activeDecklists[1]);
+        d0 =
+          p0.mainboard.length > 0
+            ? p0.mainboard
+            : parseDecklistText(PREBUILT_DECKS[0].decklistText).mainboard;
+        sb0 = p0.sideboard;
+        d1 =
+          p1.mainboard.length > 0
+            ? p1.mainboard
+            : parseDecklistText(PREBUILT_DECKS[1].decklistText).mainboard;
+        sb1 = p1.sideboard;
+      } else {
+        if (d0.length === 0) {
+          d0 = parseDecklistText(PREBUILT_DECKS[0].decklistText).cards;
+          sb0 = [];
+        }
+        if (d1.length === 0) {
+          d1 = parseDecklistText(PREBUILT_DECKS[1].decklistText).cards;
+          sb1 = [];
+        }
+      }
+
       const fresh = createInitialGameState(d0, d1, {
         mode,
         openHands: mode === 'tabletop_2p',
         skipMulligan: skipMull,
-        sideboard0: deck0Cards.length > 0 ? deck0Sideboard : [],
-        sideboard1: deck1Cards.length > 0 ? deck1Sideboard : [],
+        startingPlayerId: options?.continueSeries?.nextStartingPlayerId,
+        sideboard0: sb0,
+        sideboard1: sb1,
       });
+
+      const nextSeries =
+        options?.continueSeries ??
+        createMatchSeries(
+          matchFormat,
+          activeDeck0Text,
+          activeDeck1Text,
+          fresh.activePlayerId
+        );
+
       undoStackRef.current = [];
       setUndoCount(0);
       setDiceBanner(null);
@@ -821,6 +1030,7 @@ export function App({
       setZoneModal(null);
       setMobileToolsOpen(false);
       setMobilePhaseStopsOpen(false);
+      setShowMatchSideboard(false);
       setHandCollapsed(
         typeof window !== 'undefined'
           ? classifyViewport(window.innerWidth, window.innerHeight)
@@ -828,13 +1038,130 @@ export function App({
           : false
       );
       setActiveSeatView(0);
+      matchSeriesRef.current = nextSeries;
+      setMatchSeries(nextSeries);
       gameStateRef.current = fresh;
       setGameState(fresh);
       document.body.dataset.state = 'playing';
       setScreen('playing');
       sfx.playCardDraw();
     },
-    [deck0Cards, deck0Sideboard, deck1Cards, deck1Sideboard, mode]
+    [
+      activeDeck0Text,
+      activeDeck1Text,
+      deck0Cards,
+      deck0Sideboard,
+      deck1Cards,
+      deck1Sideboard,
+      matchFormat,
+      mode,
+    ]
+  );
+
+  const handleSideboardSwap = useCallback(
+    (
+      seat: 0 | 1,
+      cardName: string,
+      direction: 'to_sideboard' | 'to_mainboard'
+    ) => {
+      const cur = matchSeriesRef.current;
+      if (!cur) return;
+      const updated = applySideboardSwapInSeries(
+        cur,
+        seat,
+        cardName,
+        direction
+      );
+      matchSeriesRef.current = updated;
+      setMatchSeries(updated);
+    },
+    []
+  );
+
+  const handleSideboardRestoreGame1 = useCallback((seat: 0 | 1) => {
+    const cur = matchSeriesRef.current;
+    if (!cur) return;
+    const updated = restoreGame1Decklist(cur, seat);
+    matchSeriesRef.current = updated;
+    setMatchSeries(updated);
+  }, []);
+
+  const handleSideboardSelectStarter = useCallback(
+    (starterId: 0 | 1) => {
+      const cur = matchSeriesRef.current;
+      if (!cur) return;
+      const updated = setNextStarterInSeries(cur, starterId);
+      matchSeriesRef.current = updated;
+      setMatchSeries(updated);
+      if (
+        gameStateRef.current.mode === 'p2p_multiplayer' &&
+        p2pRoleRef.current === 'host'
+      ) {
+        broadcastHostSeries(updated);
+      }
+    },
+    [broadcastHostSeries]
+  );
+
+  const handleSideboardConfirmReady = useCallback(
+    (seat: 0 | 1) => {
+      const cur = matchSeriesRef.current;
+      if (!cur) return;
+
+      if (gameStateRef.current.mode === 'p2p_multiplayer') {
+        if (p2pRoleRef.current === 'host') {
+          const updated = markSeatSideboardReady(cur, 0, true);
+          matchSeriesRef.current = updated;
+          setMatchSeries(updated);
+          broadcastHostSeries(updated);
+          if (
+            updated.sideboardReady[0] &&
+            updated.sideboardReady[1] &&
+            p2pRemoteSubmissionRef.current
+          ) {
+            const nextSeries = advanceToNextGame(updated);
+            startHostP2PMatch(p2pRemoteSubmissionRef.current, {
+              existingSeries: nextSeries,
+            });
+          } else {
+            showP2PToast('Sideboard locked — waiting for opponent.');
+          }
+          return;
+        }
+        if (p2pRoleRef.current === 'guest') {
+          const peer = p2pPeerRef.current;
+          if (!peer || !peer.isOpen()) {
+            showP2PToast('Direct P2P link disconnected.');
+            return;
+          }
+          const updated = markSeatSideboardReady(cur, 1, true);
+          matchSeriesRef.current = updated;
+          setMatchSeries(updated);
+          const local = p2pLocalDeckRef.current;
+          peer.send({
+            type: 'sideboard_ready',
+            fromSeat: 1,
+            submission: {
+              playerName: local.playerName,
+              deckName: local.deckName,
+              decklistText: updated.activeDecklists[1],
+              customCards: loadPersistedCustomCards(),
+            },
+            chosenStarter:
+              updated.lastGameLoserId === 1
+                ? updated.nextStartingPlayerId
+                : undefined,
+          });
+          showP2PToast('Sideboard locked — waiting for host to deal.');
+          return;
+        }
+      }
+
+      void seat;
+      const nextSeries = advanceToNextGame(cur);
+      startNewMatch(false, { continueSeries: nextSeries });
+    },
+    [broadcastHostSeries, showP2PToast, startHostP2PMatch, startNewMatch]
   );
 
   const dispatch = useCallback(
@@ -943,13 +1270,28 @@ export function App({
 
   useEffect(() => {
     if (screen !== 'playing' || gameState.winnerId === null) return;
+    const winnerId = gameState.winnerId;
+    const isGuest =
+      gameState.mode === 'p2p_multiplayer' && p2pRoleRef.current === 'guest';
+    if (!isGuest) {
+      const curSeries = matchSeriesRef.current;
+      if (curSeries && curSeries.gameWinners.length < curSeries.gameNumber) {
+        const updatedSeries = recordGameResult(curSeries, winnerId);
+        matchSeriesRef.current = updatedSeries;
+        setMatchSeries(updatedSeries);
+        if (gameState.mode === 'p2p_multiplayer') {
+          broadcastHostSeries(updatedSeries);
+        }
+      }
+    }
     const timer = window.setTimeout(() => {
-      if (gameState.winnerId === 0) sfx.playVictory();
+      const localSeat: 0 | 1 = isGuest ? 1 : 0;
+      if (winnerId === localSeat) sfx.playVictory();
       else sfx.playDefeat();
       setScreen('gameover');
     }, 450);
     return () => window.clearTimeout(timer);
-  }, [screen, gameState.winnerId]);
+  }, [screen, gameState.winnerId, gameState.mode, broadcastHostSeries]);
 
   useEffect(() => {
     if (screen !== 'playing') return;
@@ -1008,6 +1350,10 @@ export function App({
         }
         if (zoneModal) {
           setZoneModal(null);
+          return;
+        }
+        if (showMatchSideboard) {
+          setShowMatchSideboard(false);
           return;
         }
         if (mobilePhaseStopsOpen) {
@@ -1127,6 +1473,7 @@ export function App({
     gameState.mode,
     p2pRole,
     activeSeatView,
+    showMatchSideboard,
     startNewMatch,
     dispatch,
     handleUndo,
@@ -1478,6 +1825,8 @@ export function App({
         <TitleScreen
           mode={mode}
           onChangeMode={setMode}
+          matchFormat={matchFormat}
+          onChangeMatchFormat={handleChangeMatchFormat}
           selectedDeck0Id={selectedDeck0Id}
           selectedDeck1Id={selectedDeck1Id}
           onSelectDeck0={handleSelectDeck0}
@@ -2323,31 +2672,167 @@ export function App({
           </div>
 
           {/* Opponent Hand Display on Large Desktop */}
-          <div className="hidden lg:flex items-center gap-1.5 overflow-x-auto max-w-md py-0.5">
-            {gameState.openHands
-              ? topPlayer.hand.map((inst) => (
-                  <button
-                    key={inst.instanceId}
-                    type="button"
-                    aria-label={`Opponent hand: ${inst.card.name}`}
-                    onClick={() =>
-                      setInspected({ card: inst.card, instance: inst })
-                    }
-                    className="px-2 py-0.5 rounded bg-slate-800/90 hover:bg-slate-700 border border-slate-600 text-[11px] text-slate-100 whitespace-nowrap"
-                  >
-                    {inst.card.name}
-                  </button>
-                ))
-              : topPlayer.hand.map((inst) => (
-                  <CardBackView key={inst.instanceId} compact />
-                ))}
-            {topPlayer.hand.length === 0 && (
-              <span className="text-xs text-slate-500">Empty hand</span>
-            )}
+          <div
+            data-testid="opponent-hand-bar"
+            className="hidden lg:flex items-center gap-1.5 overflow-x-auto max-w-xl py-0.5"
+          >
+            {(() => {
+              if (topPlayer.hand.length === 0) {
+                return (
+                  <span className="text-xs text-slate-500">Empty hand</span>
+                );
+              }
+              if (gameState.openHands) {
+                return topPlayer.hand.map((inst) => {
+                  const isRevealed = Boolean(
+                    inst.revealedToAll && !inst.isFaceDown
+                  );
+                  return (
+                    <button
+                      key={inst.instanceId}
+                      type="button"
+                      data-testid={
+                        isRevealed
+                          ? 'opponent-revealed-hand-card'
+                          : 'opponent-open-hand-card'
+                      }
+                      aria-label={
+                        isRevealed
+                          ? `Opponent revealed hand card: ${inst.card.name}`
+                          : `Opponent hand: ${inst.card.name}`
+                      }
+                      onClick={() =>
+                        setInspected({ card: inst.card, instance: inst })
+                      }
+                      className={`shrink-0 px-2 py-0.5 rounded border text-[11px] whitespace-nowrap inline-flex items-center gap-1.5 transition-colors ${
+                        isRevealed
+                          ? 'bg-cyan-950/90 hover:bg-cyan-900/90 border-cyan-400/70 text-cyan-100 font-semibold shadow-sm'
+                          : 'bg-slate-800/90 hover:bg-slate-700 border-slate-600 text-slate-100'
+                      }`}
+                    >
+                      {isRevealed && (
+                        <span
+                          className="text-[10px] text-cyan-300"
+                          aria-hidden="true"
+                        >
+                          ◉
+                        </span>
+                      )}
+                      <span>{inst.card.name}</span>
+                    </button>
+                  );
+                });
+              }
+
+              const revealedCards = topPlayer.hand.filter(
+                (inst) => inst.revealedToAll && !inst.isFaceDown
+              );
+              const hiddenCards = topPlayer.hand.filter(
+                (inst) => !(inst.revealedToAll && !inst.isFaceDown)
+              );
+
+              return (
+                <>
+                  {revealedCards.map((inst) => (
+                    <button
+                      key={inst.instanceId}
+                      type="button"
+                      data-testid="opponent-revealed-hand-card"
+                      aria-label={`Opponent revealed hand card: ${inst.card.name}`}
+                      onClick={() =>
+                        setInspected({ card: inst.card, instance: inst })
+                      }
+                      className="shrink-0 px-2 py-0.5 rounded border text-[11px] whitespace-nowrap inline-flex items-center gap-1.5 transition-colors bg-cyan-950/90 hover:bg-cyan-900/90 border-cyan-400/70 text-cyan-100 font-semibold shadow-sm"
+                    >
+                      <span
+                        className="text-[10px] text-cyan-300"
+                        aria-hidden="true"
+                      >
+                        ◉
+                      </span>
+                      <span>{inst.card.name}</span>
+                    </button>
+                  ))}
+                  {revealedCards.length > 0 && hiddenCards.length > 3 ? (
+                    <span
+                      data-testid="opponent-hidden-hand-stack"
+                      className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900/90 border border-slate-700/80 text-[10px] font-mono text-slate-300 whitespace-nowrap"
+                      title={`${hiddenCards.length} hidden cards in opponent's hand`}
+                    >
+                      <CardBackView compact />
+                      <span>×{hiddenCards.length} hidden</span>
+                    </span>
+                  ) : (
+                    hiddenCards.map((inst) => (
+                      <CardBackView key={inst.instanceId} compact />
+                    ))
+                  )}
+                </>
+              );
+            })()}
           </div>
 
           {/* Top-Right Compact SVG Utility Controls */}
           <div className="flex items-center gap-1 shrink-0">
+            {(() => {
+              const revealEventCount = gameState.revealHistory?.length ?? 0;
+              const liveKnownHandCount = gameState.players.reduce(
+                (acc, p) =>
+                  acc +
+                  p.hand.filter((c) => c.revealedToAll && !c.isFaceDown).length +
+                  (p.library[0]?.revealedToAll && !p.library[0]?.isFaceDown ? 1 : 0),
+                0
+              );
+              const hasReveals = revealEventCount > 0 || liveKnownHandCount > 0;
+              return (
+                <button
+                  type="button"
+                  data-testid="hud-revealed-btn"
+                  aria-label={`View revealed cards (${revealEventCount} events, ${liveKnownHandCount} currently known)`}
+                  title="Inspect Revealed Cards (shared between both players)"
+                  onClick={() => setRevealedModalOpen(true)}
+                  className={`min-h-[32px] px-2 sm:px-2.5 py-0.5 rounded-md border text-[11px] sm:text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                    hasReveals
+                      ? 'bg-cyan-950/85 hover:bg-cyan-900/85 border-cyan-400/65 text-cyan-100'
+                      : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  <svg
+                    className="w-3.5 h-3.5 shrink-0"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                  <span className="hidden sm:inline">Revealed</span>
+                  <span className="font-mono text-[10px] px-1 rounded bg-black/30 tabular-nums">
+                    {liveKnownHandCount > 0 ? liveKnownHandCount : revealEventCount}
+                  </span>
+                </button>
+              );
+            })()}
+            {matchSeries?.format === 'bo3' && (
+              <span
+                data-testid="hud-bo3-score"
+                title={`Best of 3 Match · Game ${matchSeries.gameNumber} · ${gameState.players[0].name} ${matchSeries.wins[0]} – ${matchSeries.wins[1]} ${gameState.players[1].name}`}
+                className="min-h-[30px] px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-400/45 font-mono text-[10px] sm:text-[11px] font-bold text-amber-200 inline-flex items-center gap-1 whitespace-nowrap tabular-nums"
+              >
+                <span>Bo3</span>
+                <span className="text-amber-400/70">·</span>
+                <span>G{matchSeries.gameNumber}</span>
+                <span className="text-amber-400/70">·</span>
+                <span>
+                  {matchSeries.wins[controlledSeatId]}–
+                  {matchSeries.wins[controlledSeatId === 0 ? 1 : 0]}
+                </span>
+              </span>
+            )}
             {gameState.mode === 'p2p_multiplayer' && (
               <span
                 data-testid="p2p-live-badge"
@@ -3323,26 +3808,39 @@ export function App({
                   );
                   const cyc = canCycleCard(gameState, bottomPlayer.id, inst);
                   return (
-                    <CardView
+                    <div
                       key={inst.instanceId}
-                      card={inst.card}
-                      instance={inst}
-                      gameState={gameState}
-                      variant="hand"
-                      density={viewportMetrics.handCardDensity}
-                      draggableCard
-                      playable={check.playable || cyc.cyclable}
-                      onDragStartCard={() =>
-                        setDraggedCard({ instance: inst, fromZone: 'hand' })
-                      }
-                      onDragEndCard={() => setDraggedCard(null)}
-                      onClick={() =>
-                        initiateCardPlayOrOptions(bottomPlayer.id, inst, 'hand')
-                      }
-                      onInspect={() =>
-                        setInspected({ card: inst.card, instance: inst })
-                      }
-                    />
+                      className="relative shrink-0"
+                    >
+                      {inst.revealedToAll && (
+                        <span
+                          data-testid="own-hand-revealed-badge"
+                          title="This card is currently revealed to both players"
+                          className="pointer-events-none absolute -top-2 left-1/2 -translate-x-1/2 z-20 px-1.5 py-0.5 rounded bg-cyan-950/95 border border-cyan-400/75 font-mono text-[9px] font-bold uppercase tracking-wider text-cyan-200 shadow whitespace-nowrap"
+                        >
+                          Revealed
+                        </span>
+                      )}
+                      <CardView
+                        card={inst.card}
+                        instance={inst}
+                        gameState={gameState}
+                        variant="hand"
+                        density={viewportMetrics.handCardDensity}
+                        draggableCard
+                        playable={check.playable || cyc.cyclable}
+                        onDragStartCard={() =>
+                          setDraggedCard({ instance: inst, fromZone: 'hand' })
+                        }
+                        onDragEndCard={() => setDraggedCard(null)}
+                        onClick={() =>
+                          initiateCardPlayOrOptions(bottomPlayer.id, inst, 'hand')
+                        }
+                        onInspect={() =>
+                          setInspected({ card: inst.card, instance: inst })
+                        }
+                      />
+                    </div>
                   );
                 })}
                 {bottomPlayer.hand.length === 0 && (
@@ -3645,13 +4143,24 @@ export function App({
               <button
                 type="button"
                 onClick={() => dispatch({ type: 'TOGGLE_OPEN_HANDS' })}
-                className={`col-span-2 min-h-[42px] rounded-lg border text-xs font-semibold ${
+                className={`min-h-[42px] rounded-lg border text-xs font-semibold ${
                   gameState.openHands
                     ? 'bg-amber-950 border-amber-500/60 text-amber-200'
                     : 'bg-slate-900 border-slate-700 text-slate-300'
                 }`}
               >
                 Open Hands: {gameState.openHands ? 'On' : 'Off'}
+              </button>
+              <button
+                type="button"
+                disabled={bottomPlayer.hand.length === 0}
+                onClick={() => {
+                  dispatch({ type: 'REVEAL_HAND', playerId: bottomPlayer.id });
+                  setMobileToolsOpen(false);
+                }}
+                className="min-h-[42px] rounded-lg bg-cyan-950/75 hover:bg-cyan-900/75 disabled:opacity-40 border border-cyan-500/50 text-xs font-semibold text-cyan-100"
+              >
+                Reveal Hand ({bottomPlayer.hand.length})
               </button>
             </div>
 
@@ -3828,6 +4337,64 @@ export function App({
         </Suspense>
       )}
 
+      {/* Live Revealed Card Banner (visible to both players on any new reveal) */}
+      {liveRevealBannerId &&
+        latestRevealEvent &&
+        latestRevealEvent.id === liveRevealBannerId &&
+        !revealedModalOpen &&
+        !gameState.pendingChoice && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="live-reveal-banner"
+            className="fixed top-14 left-1/2 -translate-x-1/2 z-40 max-w-[92vw] sm:max-w-2xl rounded-xl bg-[#101827]/95 border border-cyan-400/65 px-3.5 py-2 shadow-2xl flex flex-wrap items-center gap-2.5"
+          >
+            <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/50 font-mono text-[10px] font-bold uppercase text-cyan-200 whitespace-nowrap">
+              Revealed · {latestRevealEvent.sourceName}
+            </span>
+            <span className="text-xs text-slate-200 truncate max-w-[260px] sm:max-w-sm">
+              {latestRevealEvent.playerName}:{' '}
+              <strong className="text-cyan-100">
+                {latestRevealEvent.cards.map((c) => c.card.name).join(', ')}
+              </strong>
+            </span>
+            <div className="flex items-center gap-1.5 ml-auto">
+              <button
+                type="button"
+                onClick={() => {
+                  setLiveRevealBannerId(null);
+                  setRevealedModalOpen(true);
+                }}
+                className="min-h-[28px] px-2.5 py-1 rounded bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] whitespace-nowrap"
+              >
+                Inspect Revealed
+              </button>
+              <button
+                type="button"
+                aria-label="Dismiss reveal notification"
+                onClick={() => setLiveRevealBannerId(null)}
+                className="min-h-[28px] w-7 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        )}
+
+      {/* Shared Revealed Cards Viewer Modal (accessible to either player) */}
+      {revealedModalOpen && (
+        <RevealedCardsModal
+          gameState={gameState}
+          controlledSeatId={controlledSeatId}
+          onClose={() => setRevealedModalOpen(false)}
+          onDispatch={dispatch}
+          onInspectCard={(card, inst) => {
+            setRevealedModalOpen(false);
+            setInspected({ card, instance: inst });
+          }}
+        />
+      )}
+
       {/* P2P Notification Toast */}
       {p2pToast && (
         <div
@@ -3861,12 +4428,28 @@ export function App({
           </div>
         )}
 
+      {/* Inter-Game Best-of-3 Sideboarding Modal */}
+      {showMatchSideboard && matchSeries && matchSeries.inSideboarding && (
+        <MatchSideboardModal
+          mode={gameState.mode}
+          series={matchSeries}
+          playerNames={[gameState.players[0].name, gameState.players[1].name]}
+          localSeatId={controlledSeatId}
+          onSwapCard={handleSideboardSwap}
+          onRestoreGame1={handleSideboardRestoreGame1}
+          onSelectStarter={handleSideboardSelectStarter}
+          onConfirmReady={handleSideboardConfirmReady}
+          onClose={() => setShowMatchSideboard(false)}
+        />
+      )}
+
       {/* Pause & Game Over Modals */}
-      {(screen === 'paused' || screen === 'gameover') && (
+      {(screen === 'paused' || screen === 'gameover') && !showMatchSideboard && (
         <StatusModal
           kind={screen}
           gameState={gameState}
           localSeatId={controlledSeatId}
+          matchSeries={matchSeries}
           onResume={() => setScreen('playing')}
           onRestart={() => {
             if (gameState.mode === 'p2p_multiplayer') {
@@ -3884,11 +4467,22 @@ export function App({
             startNewMatch(false);
           }}
           onConcede={
-            gameState.mode === 'p2p_multiplayer'
+            gameState.mode === 'p2p_multiplayer' ||
+            matchSeries?.format === 'bo3'
               ? () => {
                   setScreen('playing');
                   dispatch({ type: 'CONCEDE', playerId: controlledSeatId });
                 }
+              : undefined
+          }
+          onOpenMatchSideboard={
+            matchSeries?.format === 'bo3' && matchSeries.inSideboarding
+              ? () => setShowMatchSideboard(true)
+              : undefined
+          }
+          onSkipSideboardNextGame={
+            matchSeries?.format === 'bo3' && matchSeries.inSideboarding
+              ? () => handleSideboardConfirmReady(controlledSeatId)
               : undefined
           }
           onOpenSideboard={
@@ -3903,6 +4497,7 @@ export function App({
             if (gameState.mode === 'p2p_multiplayer') {
               resetP2PSession();
             }
+            setShowMatchSideboard(false);
             setScreen('title');
           }}
         />
