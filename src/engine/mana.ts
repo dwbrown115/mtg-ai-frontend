@@ -1,5 +1,6 @@
 import {
   CardInstance,
+  EffectAtom,
   ManaColor,
   ManaPool,
   ParsedManaCost,
@@ -81,12 +82,31 @@ export interface ManaSourceOption {
   options: ManaColor[][];
 }
 
+export function getEffectiveAddManaOptions(
+  addMana: Extract<EffectAtom, { type: 'ADD_MANA' }>,
+  sourceInstanceId: string,
+  exileZones: CardInstance[][]
+): ManaColor[][] {
+  if (addMana.ifExiledWithSelf && addMana.ifExiledWithSelf.length > 0) {
+    const hasLinkedExile = exileZones.some((zone) =>
+      zone.some((c) => c.exiledByInstanceId === sourceInstanceId)
+    );
+    if (hasLinkedExile) {
+      return addMana.ifExiledWithSelf;
+    }
+  }
+  return addMana.options;
+}
+
 export function getAvailableManaSources(player: PlayerState): ManaSourceOption[] {
   const sources: ManaSourceOption[] = [];
 
   for (const perm of player.battlefield) {
-    if (perm.tapped) continue;
-    const isCreature = perm.card.types.includes('Creature');
+    if (perm.tapped || perm.phasedOut) continue;
+    const isCreature =
+      perm.card.types.includes('Creature') ||
+      Boolean(perm.isFaceDown) ||
+      Boolean(perm.crewedUntilEndOfTurn);
     const hasHaste =
       perm.tempKeywords.some((k) => k.toLowerCase() === 'haste') ||
       perm.parsedAbilities.some(
@@ -100,14 +120,18 @@ export function getAvailableManaSources(player: PlayerState): ManaSourceOption[]
       if (ab.kind === 'mana' && ab.cost?.tapSelf && !ab.cost.manaCost && !ab.cost.sacrificeSelf) {
         const addManaEffect = ab.effects.find((e) => e.type === 'ADD_MANA');
         if (addManaEffect && addManaEffect.type === 'ADD_MANA') {
-          let scaledOptions = addManaEffect.options;
+          let scaledOptions = getEffectiveAddManaOptions(
+            addManaEffect,
+            perm.instanceId,
+            [player.exile]
+          );
           if (addManaEffect.scaleBySubtype) {
             const subLower = addManaEffect.scaleBySubtype.toLowerCase();
             const count = player.battlefield.filter((p) =>
               p.card.subtypes?.some((s) => s.toLowerCase() === subLower)
             ).length;
             if (count <= 0) continue;
-            scaledOptions = addManaEffect.options.map((opt) => {
+            scaledOptions = scaledOptions.map((opt) => {
               const expanded: ManaColor[] = [];
               for (let i = 0; i < count; i++) expanded.push(...opt);
               return expanded;

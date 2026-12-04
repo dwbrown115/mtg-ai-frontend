@@ -452,10 +452,14 @@ export const CardView: React.FC<CardViewProps> = ({
       ? `${card.power ?? '*'}/${card.toughness ?? '*'}`
       : `${displayP}/${displayT}`;
 
-  const isCreature = card.types.includes('Creature') || isFaceDown;
+  const isCreature =
+    card.types.includes('Creature') ||
+    isFaceDown ||
+    Boolean(instance?.crewedUntilEndOfTurn);
   const isPlaneswalker = !isFaceDown && card.types.includes('Planeswalker');
   const isSaga = !isFaceDown && Boolean(card.subtypes?.includes('Saga'));
   const tapped = instance?.tapped ?? false;
+  const phasedOut = Boolean(instance?.phasedOut);
   const customNote = instance?.customNote;
   const pwLayout = isPlaneswalker
     ? parsePlaneswalkerAbilities(card.text)
@@ -471,7 +475,7 @@ export const CardView: React.FC<CardViewProps> = ({
   if (variant === 'land') {
     const landCounters = renderCounterBadgeList(instance?.counters, {
       isPlaneswalker: false,
-      isSaga: false,
+      isSaga,
       maxBadges: 2,
     });
     return (
@@ -517,6 +521,22 @@ export const CardView: React.FC<CardViewProps> = ({
             </span>
           </div>
           {landCounters && <div className="w-full">{landCounters}</div>}
+          {instance && gameState && (() => {
+            const linked = [
+              ...gameState.players[0].exile,
+              ...gameState.players[1].exile,
+            ].filter((c) => c.exiledByInstanceId === instance.instanceId);
+            if (linked.length === 0) return null;
+            return (
+              <div
+                data-testid={`land-imprinted-badge-${instance.instanceId}`}
+                title={`Exiled with ${card.name}: ${linked.map((c) => c.card.name).join(', ')}`}
+                className="w-full px-1 py-0.2 rounded bg-cyan-950/90 border border-cyan-400/50 text-[8px] font-mono text-cyan-200 truncate"
+              >
+                EXILED: {linked[0].card.name}
+              </div>
+            );
+          })()}
           <div className="flex items-center justify-between gap-1 text-[10px] text-slate-300 w-full">
             <span className="inline-flex items-center gap-0.5">
               {(card.colorIdentity && card.colorIdentity.length > 0
@@ -576,7 +596,7 @@ export const CardView: React.FC<CardViewProps> = ({
         onDrop={onDropOnCard}
         className={`group relative flex flex-col items-center transition-transform duration-150 ${
           tapped ? 'rotate-[10deg] opacity-80' : 'sm:hover:-translate-y-1'
-        }`}
+        } ${phasedOut ? 'opacity-45' : ''}`}
       >
         {/* Visually Tucked Attached Auras & Equipment */}
         {attachedCards && attachedCards.length > 0 && (
@@ -624,6 +644,8 @@ export const CardView: React.FC<CardViewProps> = ({
                 ? 'w-[108px] h-[136px] p-1.5'
                 : 'w-[104px] h-[136px] sm:w-[132px] sm:h-[166px] p-1 sm:p-1.5'
             } rounded-lg border-2 flex flex-col justify-between text-left shadow-lg transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+              phasedOut ? 'border-dashed' : ''
+            } ${
               isFaceDown
                 ? 'border-amber-800/80 bg-[#1f160f]'
                 : isPlaneswalker
@@ -699,12 +721,115 @@ export const CardView: React.FC<CardViewProps> = ({
                 )
               )}
 
-              <div className="absolute top-0.5 left-1 flex items-center gap-1 text-[8px] sm:text-[9px] font-mono">
+              <div className="absolute top-0.5 left-1 right-1 flex flex-wrap items-center gap-0.5 text-[8px] sm:text-[9px] font-mono">
                 {instance?.isToken && (
                   <span className="px-1 bg-black/75 text-amber-200 rounded">
                     TOK
                   </span>
                 )}
+                {phasedOut && (
+                  <span
+                    title="Phased out (treated as though it does not exist until your next untap step)"
+                    className="px-1 bg-indigo-950/95 border border-indigo-400/60 text-indigo-200 rounded"
+                  >
+                    PHASED
+                  </span>
+                )}
+                {instance?.crewedUntilEndOfTurn && (
+                  <span
+                    data-testid="crewed-badge"
+                    title="Crewed Vehicle (artifact creature until end of turn)"
+                    className="px-1 bg-amber-950/95 border border-amber-400/60 text-amber-200 rounded"
+                  >
+                    CREWED
+                  </span>
+                )}
+                {instance && gameState && (() => {
+                  const linked = [
+                    ...gameState.players[0].exile,
+                    ...gameState.players[1].exile,
+                  ].filter((c) => c.exiledByInstanceId === instance.instanceId);
+                  if (linked.length === 0) return null;
+                  return (
+                    <span
+                      data-testid={`perm-exiled-badge-${instance.instanceId}`}
+                      title={`Exiled with ${card.name}: ${linked.map((c) => c.card.name).join(', ')}`}
+                      className="px-1 bg-cyan-950/95 border border-cyan-400/60 text-cyan-200 rounded truncate max-w-[80px]"
+                    >
+                      EXILED ({linked.length})
+                    </span>
+                  );
+                })()}
+                {instance?.isSaddled && (
+                  <span
+                    title="Saddled Mount until end of turn"
+                    className="px-1 bg-emerald-950/95 border border-emerald-400/60 text-emerald-200 rounded"
+                  >
+                    SADDLED
+                  </span>
+                )}
+                {instance?.suspected && (
+                  <span
+                    title="Suspected (has Menace and can't block)"
+                    className="px-1 bg-rose-950/95 border border-rose-400/60 text-rose-200 rounded"
+                  >
+                    SUSPECT
+                  </span>
+                )}
+                {instance?.goadedUntilTurn !== undefined &&
+                  gameState &&
+                  gameState.turnNumber <= instance.goadedUntilTurn && (
+                    <span
+                      title="Goaded (must attack if able)"
+                      className="px-1 bg-orange-950/95 border border-orange-400/60 text-orange-200 rounded"
+                    >
+                      GOADED
+                    </span>
+                  )}
+                {instance?.detainedUntilTurn !== undefined &&
+                  gameState &&
+                  gameState.turnNumber <= instance.detainedUntilTurn && (
+                    <span
+                      title="Detained (can't attack, block, or activate abilities)"
+                      className="px-1 bg-sky-950/95 border border-sky-400/60 text-sky-200 rounded"
+                    >
+                      DETAINED
+                    </span>
+                  )}
+                {(instance?.regeneratedThisTurn ?? 0) > 0 && (
+                  <span
+                    title="Regeneration shield active this turn"
+                    className="px-1 bg-teal-950/95 border border-teal-400/60 text-teal-200 rounded"
+                  >
+                    REGEN
+                  </span>
+                )}
+                {instance?.isRenowned && (
+                  <span
+                    title="Renowned"
+                    className="px-1 bg-yellow-950/95 border border-yellow-400/60 text-yellow-200 rounded"
+                  >
+                    RENOWN
+                  </span>
+                )}
+                {instance?.isMonstrous && (
+                  <span
+                    title="Monstrous"
+                    className="px-1 bg-fuchsia-950/95 border border-fuchsia-400/60 text-fuchsia-200 rounded"
+                  >
+                    MONSTROUS
+                  </span>
+                )}
+                {isFaceDown &&
+                  (instance?.faceDownKind === 'disguise' ||
+                    instance?.faceDownKind === 'cloak') && (
+                    <span
+                      title="Face-down with Ward {2}"
+                      className="px-1 bg-cyan-950/95 border border-cyan-400/60 text-cyan-200 rounded"
+                    >
+                      WARD {'{2}'}
+                    </span>
+                  )}
                 {instance?.tempControlRevertTo !== undefined && (
                   <span
                     title="Temporary control until end of turn"

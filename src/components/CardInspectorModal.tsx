@@ -7,7 +7,12 @@ import {
   canActivatePermanentAbility,
   canCycleCard,
   canPlayCard,
+  getEffectiveStats,
 } from '../engine/gameEngine';
+import {
+  canCastOrActivateCost,
+  getEffectiveAddManaOptions,
+} from '../engine/mana';
 import { parseCardOracle } from '../engine/oracleParser';
 import {
   AtomicCard,
@@ -33,8 +38,11 @@ interface CardInspectorModalProps {
   ) => void;
   onInitiateCastFromInspector?: (
     instance: CardInstance,
-    fromZone: 'hand' | 'graveyard'
+    fromZone: 'hand' | 'graveyard' | 'exile'
   ) => void;
+  onInspectCard?: (instance: CardInstance) => void;
+  returnToZoneLabel?: string;
+  onReturnToZone?: () => void;
 }
 
 export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
@@ -46,11 +54,15 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
   onDispatch,
   onRequestAbilityTarget,
   onInitiateCastFromInspector,
+  onInspectCard,
+  returnToZoneLabel,
+  onReturnToZone,
 }) => {
   const abilities = instance ? instance.parsedAbilities : parseCardOracle(card);
   const isOnBattlefield = instance?.zone === 'battlefield';
   const isInHand = instance?.zone === 'hand';
   const isInGraveyard = instance?.zone === 'graveyard';
+  const isInExile = instance?.zone === 'exile';
   const [noteDraft, setNoteDraft] = useState<string>(instance?.customNote ?? '');
 
   const [showSandboxTools, setShowSandboxTools] = useState(false);
@@ -59,6 +71,29 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
   );
   const activeCounterEntries = Object.entries(instance?.counters ?? {}).filter(
     ([, count]) => count > 0
+  );
+
+  const ownerPlayer =
+    instance && gameState ? gameState.players[instance.ownerId] : null;
+  const controllerPlayer =
+    instance && gameState ? gameState.players[instance.controllerId] : null;
+
+  const isSorceryTiming = Boolean(
+    gameState &&
+      instance &&
+      gameState.activePlayerId === instance.ownerId &&
+      (gameState.phase === 'main1' || gameState.phase === 'main2') &&
+      gameState.stack.length === 0 &&
+      !gameState.pendingChoice &&
+      gameState.winnerId === null
+  );
+
+  const isGameActive = Boolean(
+    gameState &&
+      gameState.winnerId === null &&
+      gameState.phase !== 'mulligan' &&
+      gameState.phase !== 'untap' &&
+      !gameState.pendingChoice
   );
 
   const handPlayStatus =
@@ -71,17 +106,166 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
       ? canCycleCard(gameState, instance.ownerId, instance)
       : null;
 
-  const flashbackStatus =
+  const graveyardPlayStatus =
     isInGraveyard && instance && gameState
       ? canPlayCard(gameState, instance.ownerId, instance, 'graveyard')
+      : null;
+
+  const exilePlayStatus =
+    isInExile && instance && gameState
+      ? canPlayCard(gameState, instance.ownerId, instance, 'exile')
       : null;
 
   const hasFlashbackAbility = abilities.some(
     (a) => a.kind === 'alt_cost_flashback'
   );
+  const escapeAb = abilities.find((a) => a.kind === 'alt_cost_escape');
+  const jumpStartAb = abilities.find((a) => a.kind === 'alt_cost_jump_start');
+  const unearthAb = abilities.find((a) => a.kind === 'alt_cost_unearth');
+  const evokeAb = abilities.find((a) => a.kind === 'alt_cost_evoke');
+  const dashAb = abilities.find((a) => a.kind === 'alt_cost_dash');
+  const blitzAb = abilities.find((a) => a.kind === 'alt_cost_blitz');
+  const buybackAb = abilities.find((a) => a.kind === 'alt_cost_buyback');
+  const suspendAb = abilities.find((a) => a.kind === 'alt_cost_suspend');
+  const foretellAb = abilities.find((a) => a.kind === 'alt_cost_foretell');
+  const plotAb = abilities.find((a) => a.kind === 'alt_cost_plot');
+  const morphAb = abilities.find((a) => a.kind === 'alt_cost_morph');
+  const disguiseAb = abilities.find((a) => a.kind === 'alt_cost_disguise');
+  const crewAb = abilities.find((a) => a.kind === 'activated_crew');
+  const saddleAb = abilities.find((a) => a.kind === 'activated_saddle');
+
+  const canSuspend = Boolean(
+    isInHand &&
+      isSorceryTiming &&
+      suspendAb?.altCost &&
+      ownerPlayer &&
+      canCastOrActivateCost(suspendAb.altCost, ownerPlayer)
+  );
+  const canForetell = Boolean(
+    isInHand &&
+      isSorceryTiming &&
+      foretellAb &&
+      ownerPlayer &&
+      canCastOrActivateCost('{2}', ownerPlayer)
+  );
+  const canPlot = Boolean(
+    isInHand &&
+      isSorceryTiming &&
+      plotAb?.altCost &&
+      ownerPlayer &&
+      canCastOrActivateCost(plotAb.altCost, ownerPlayer)
+  );
+  const canEvoke = Boolean(
+    isInHand &&
+      isSorceryTiming &&
+      evokeAb?.altCost &&
+      ownerPlayer &&
+      canCastOrActivateCost(evokeAb.altCost, ownerPlayer)
+  );
+  const canDash = Boolean(
+    isInHand &&
+      isSorceryTiming &&
+      dashAb?.altCost &&
+      ownerPlayer &&
+      canCastOrActivateCost(dashAb.altCost, ownerPlayer)
+  );
+  const canBlitz = Boolean(
+    isInHand &&
+      isSorceryTiming &&
+      blitzAb?.altCost &&
+      ownerPlayer &&
+      canCastOrActivateCost(blitzAb.altCost, ownerPlayer)
+  );
+  const canBuyback = Boolean(
+    isInHand &&
+      handPlayStatus?.playable &&
+      buybackAb?.altCost &&
+      ownerPlayer &&
+      canCastOrActivateCost(
+        `${card.manaCost ?? ''}${buybackAb.altCost}`,
+        ownerPlayer
+      )
+  );
+  const canCastFaceDown = Boolean(
+    isInHand &&
+      isSorceryTiming &&
+      (morphAb || disguiseAb) &&
+      ownerPlayer &&
+      canCastOrActivateCost('{3}', ownerPlayer)
+  );
+  const canUnearth = Boolean(
+    isInGraveyard &&
+      isSorceryTiming &&
+      unearthAb?.altCost &&
+      ownerPlayer &&
+      canCastOrActivateCost(unearthAb.altCost, ownerPlayer)
+  );
+  const canEscape = Boolean(
+    isInGraveyard &&
+      isSorceryTiming &&
+      escapeAb?.altCost &&
+      ownerPlayer &&
+      ownerPlayer.graveyard.filter((g) => g.instanceId !== instance?.instanceId)
+        .length >= (escapeAb.altParam ?? 3) &&
+      canCastOrActivateCost(escapeAb.altCost, ownerPlayer)
+  );
+  const canJumpStart = Boolean(
+    isInGraveyard &&
+      isGameActive &&
+      jumpStartAb &&
+      ownerPlayer &&
+      ownerPlayer.hand.length >= 1 &&
+      canCastOrActivateCost(card.manaCost, ownerPlayer)
+  );
+
+  // Crew / Saddle total available untapped creature power
+  const availableCrewPower =
+    isOnBattlefield && instance && gameState && controllerPlayer
+      ? controllerPlayer.battlefield
+          .filter(
+            (c) =>
+              c.instanceId !== instance.instanceId &&
+              !c.tapped &&
+              !c.phasedOut &&
+              (c.card.types.includes('Creature') ||
+                c.isFaceDown ||
+                c.crewedUntilEndOfTurn)
+          )
+          .reduce(
+            (sum, c) => sum + Math.max(0, getEffectiveStats(c, gameState).power),
+            0
+          )
+      : 0;
+
+  const canCrew = Boolean(
+    isOnBattlefield &&
+      isGameActive &&
+      crewAb &&
+      instance &&
+      !instance.phasedOut &&
+      !instance.crewedUntilEndOfTurn &&
+      availableCrewPower >= (crewAb.altParam ?? 1)
+  );
+  const canSaddle = Boolean(
+    isOnBattlefield &&
+      isSorceryTiming &&
+      saddleAb &&
+      instance &&
+      !instance.phasedOut &&
+      !instance.isSaddled &&
+      availableCrewPower >= (saddleAb.altParam ?? 1)
+  );
+  const canTurnFaceUp = Boolean(
+    isOnBattlefield &&
+      isGameActive &&
+      instance?.isFaceDown &&
+      instance.faceDownTurnUpCost &&
+      controllerPlayer &&
+      canCastOrActivateCost(instance.faceDownTurnUpCost, controllerPlayer)
+  );
 
   // Filter battlefield abilities strictly to ONLY those that are currently legal/activatable
-  const availableBattlefieldAbilities =
+  const checkedBattlefieldAbilities =
     isOnBattlefield && instance && gameState
       ? abilities
           .filter((a) => a.kind === 'mana' || a.kind === 'activated')
@@ -94,8 +278,25 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
               ab
             ),
           }))
-          .filter((item) => item.check.activatable)
       : [];
+
+  const availableBattlefieldAbilities = checkedBattlefieldAbilities.filter(
+    (item) => item.check.activatable
+  );
+
+  const unavailableGrantedAbilities = checkedBattlefieldAbilities.filter(
+    (item) => !item.check.activatable && item.ability.id.startsWith('granted_')
+  );
+
+  const sagaChaptersOnCard =
+    isOnBattlefield && !instance?.isFaceDown && card.subtypes?.includes('Saga')
+      ? Array.from(
+          new Set(
+            abilities.flatMap((a) => a.sagaChapters ?? [])
+          )
+        ).sort((a, b) => a - b)
+      : [];
+  const currentLoreCount = instance?.counters?.lore ?? 0;
 
   const handleActivate = (ab: ParsedAbility, manaChoiceIndex?: number) => {
     if (!instance || !gameState) return;
@@ -126,7 +327,22 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
   const hasAnyExecutableOption =
     Boolean(isInHand && handPlayStatus?.playable) ||
     Boolean(isInHand && cycleStatus?.cyclable) ||
-    Boolean(isInGraveyard && hasFlashbackAbility && flashbackStatus?.playable) ||
+    canSuspend ||
+    canForetell ||
+    canPlot ||
+    canEvoke ||
+    canDash ||
+    canBlitz ||
+    canBuyback ||
+    canCastFaceDown ||
+    Boolean(isInGraveyard && hasFlashbackAbility && graveyardPlayStatus?.playable) ||
+    canUnearth ||
+    canEscape ||
+    canJumpStart ||
+    Boolean(isInExile && exilePlayStatus?.playable) ||
+    canCrew ||
+    canSaddle ||
+    canTurnFaceUp ||
     availableBattlefieldAbilities.length > 0;
 
   return (
@@ -213,7 +429,7 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
                   </button>
                 )}
 
-                {/* Hand Cycling Option */}
+                {/* Hand Cycling / Typecycling Option */}
                 {isInHand && cycleStatus?.cyclable && (
                   <button
                     type="button"
@@ -227,10 +443,169 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
                     }}
                     className="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
                   >
-                    <span>Cycle {card.name} (Discard &amp; Draw 1)</span>
+                    <span>
+                      {cycleStatus.isTypecycling
+                        ? `Typecycle ${card.name} (Discard & Search)`
+                        : `Cycle ${card.name} (Discard & Draw 1)`}
+                    </span>
                     <span className="font-mono text-[11px]">
                       {cycleStatus.cost}
                     </span>
+                  </button>
+                )}
+
+                {/* Hand Alternate Cast & Special Action Keyword Options */}
+                {canEvoke && evokeAb && (
+                  <button
+                    type="button"
+                    data-testid="evoke-btn"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'CAST_SPELL',
+                        playerId: instance.ownerId,
+                        instanceId: instance.instanceId,
+                        fromZone: 'hand',
+                        evoke: true,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-violet-500 hover:bg-violet-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>Cast with Evoke (Sacrifice on ETB)</span>
+                    <span className="font-mono text-[11px]">{evokeAb.altCost}</span>
+                  </button>
+                )}
+                {canDash && dashAb && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'CAST_SPELL',
+                        playerId: instance.ownerId,
+                        instanceId: instance.instanceId,
+                        fromZone: 'hand',
+                        dash: true,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>Cast with Dash (Haste, bounce at End Step)</span>
+                    <span className="font-mono text-[11px]">{dashAb.altCost}</span>
+                  </button>
+                )}
+                {canBlitz && blitzAb && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'CAST_SPELL',
+                        playerId: instance.ownerId,
+                        instanceId: instance.instanceId,
+                        fromZone: 'hand',
+                        blitz: true,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>Cast with Blitz (Haste, sac &amp; draw at End Step)</span>
+                    <span className="font-mono text-[11px]">{blitzAb.altCost}</span>
+                  </button>
+                )}
+                {canBuyback && buybackAb && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'CAST_SPELL',
+                        playerId: instance.ownerId,
+                        instanceId: instance.instanceId,
+                        fromZone: 'hand',
+                        buyback: true,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>Cast with Buyback (Return to Hand)</span>
+                    <span className="font-mono text-[11px]">+{buybackAb.altCost}</span>
+                  </button>
+                )}
+                {canCastFaceDown && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'CAST_SPELL',
+                        playerId: instance.ownerId,
+                        instanceId: instance.instanceId,
+                        fromZone: 'hand',
+                        faceDown: disguiseAb ? 'disguise' : 'morph',
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 border border-amber-400/50 text-amber-100 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>
+                      Cast Face Down ({disguiseAb ? 'Disguise 2/2 Ward {2}' : 'Morph 2/2'})
+                    </span>
+                    <span className="font-mono text-[11px]">{'{3}'}</span>
+                  </button>
+                )}
+                {canSuspend && suspendAb && (
+                  <button
+                    type="button"
+                    data-testid="suspend-btn"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'SUSPEND_CARD',
+                        playerId: instance.ownerId,
+                        instanceId: instance.instanceId,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>
+                      Suspend {suspendAb.altParam ?? 1} (Exile with Time Counters)
+                    </span>
+                    <span className="font-mono text-[11px]">{suspendAb.altCost}</span>
+                  </button>
+                )}
+                {canForetell && (
+                  <button
+                    type="button"
+                    data-testid="foretell-btn"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'FORETELL_CARD',
+                        playerId: instance.ownerId,
+                        instanceId: instance.instanceId,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>Foretell (Exile Face Down for Later Turn)</span>
+                    <span className="font-mono text-[11px]">{'{2}'}</span>
+                  </button>
+                )}
+                {canPlot && plotAb && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'PLOT_CARD',
+                        playerId: instance.ownerId,
+                        instanceId: instance.instanceId,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>Plot (Exile Now, Cast Free on Later Turn)</span>
+                    <span className="font-mono text-[11px]">{plotAb.altCost}</span>
                   </button>
                 )}
 
@@ -257,10 +632,10 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
                     </button>
                   )}
 
-                {/* Graveyard Flashback Option */}
+                {/* Graveyard Flashback / Unearth / Escape / Jump-start Options */}
                 {isInGraveyard &&
                   hasFlashbackAbility &&
-                  flashbackStatus?.playable &&
+                  graveyardPlayStatus?.playable &&
                   onInitiateCastFromInspector && (
                     <button
                       type="button"
@@ -272,10 +647,236 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
                     >
                       <span>Cast with Flashback: {card.name}</span>
                       <span className="font-mono text-[11px]">
-                        {flashbackStatus.effectiveBaseCost}
+                        {graveyardPlayStatus.effectiveBaseCost}
                       </span>
                     </button>
                   )}
+                {canUnearth && unearthAb && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'UNEARTH_CARD',
+                        playerId: instance.ownerId,
+                        instanceId: instance.instanceId,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>Unearth (Haste, exile at End Step)</span>
+                    <span className="font-mono text-[11px]">{unearthAb.altCost}</span>
+                  </button>
+                )}
+                {canEscape && escapeAb && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'CAST_SPELL',
+                        playerId: instance.ownerId,
+                        instanceId: instance.instanceId,
+                        fromZone: 'graveyard',
+                        escape: true,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>
+                      Cast with Escape (Exile {escapeAb.altParam ?? 3} from Graveyard)
+                    </span>
+                    <span className="font-mono text-[11px]">{escapeAb.altCost}</span>
+                  </button>
+                )}
+                {canJumpStart && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'CAST_SPELL',
+                        playerId: instance.ownerId,
+                        instanceId: instance.instanceId,
+                        fromZone: 'graveyard',
+                        jumpStart: true,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>Cast with Jump-start (Discard 1 Card)</span>
+                    <span className="font-mono text-[11px]">{card.manaCost || '0'}</span>
+                  </button>
+                )}
+
+                {/* Exile Casting Options (Foretold / Plotted) & Suspended Status */}
+                {isInExile && exilePlayStatus?.playable && onInitiateCastFromInspector && (
+                  <button
+                    type="button"
+                    data-testid="cast-from-exile-btn"
+                    onClick={() => {
+                      onClose();
+                      onInitiateCastFromInspector(instance, 'exile');
+                    }}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>
+                      {instance.plottedTurn !== undefined
+                        ? `Cast Plotted Spell Free: ${card.name}`
+                        : `Cast Foretold Spell: ${card.name}`}
+                    </span>
+                    <span className="font-mono text-[11px]">
+                      {exilePlayStatus.effectiveBaseCost || 'Free'}
+                    </span>
+                  </button>
+                )}
+                {isInExile && instance.suspended && (
+                  <div className="p-2.5 rounded-lg bg-sky-950/50 border border-sky-500/40 text-xs text-sky-200 font-mono">
+                    Suspended · Time counters remaining:{' '}
+                    {instance.counters?.time ?? 0} (casts free when last counter is removed)
+                  </div>
+                )}
+                {isInExile && instance && gameState && (() => {
+                  const sourcePerm = instance.exiledByInstanceId
+                    ? [
+                        ...gameState.players[0].battlefield,
+                        ...gameState.players[1].battlefield,
+                        ...gameState.players[0].graveyard,
+                        ...gameState.players[1].graveyard,
+                      ].find((b) => b.instanceId === instance.exiledByInstanceId)
+                    : undefined;
+                  return (
+                    <div
+                      data-testid="inspector-exile-status"
+                      className="p-2.5 rounded-lg bg-cyan-950/40 border border-cyan-500/40 text-xs text-cyan-100 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div className="space-y-0.5">
+                        <div className="font-semibold text-cyan-200">
+                          {sourcePerm
+                            ? `Exiled with ${sourcePerm.card.name}`
+                            : 'Currently in Exile'}
+                          {instance.isFaceDown ? ' (Face Down)' : ''}
+                        </div>
+                        <div className="text-[11px] text-slate-300">
+                          Owner: {ownerPlayer?.name ?? `Player ${instance.ownerId + 1}`}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {sourcePerm && onInspectCard && (
+                          <button
+                            type="button"
+                            data-testid="inspect-exile-source-btn"
+                            onClick={() => onInspectCard(sourcePerm)}
+                            className="min-h-[34px] px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-cyan-500/40 text-[11px] font-semibold text-cyan-200 whitespace-nowrap"
+                          >
+                            Inspect {sourcePerm.card.name}
+                          </button>
+                        )}
+                        {onReturnToZone && returnToZoneLabel && (
+                          <button
+                            type="button"
+                            data-testid="back-to-zone-btn"
+                            onClick={onReturnToZone}
+                            className="min-h-[34px] px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-semibold text-slate-200 whitespace-nowrap"
+                          >
+                            ← {returnToZoneLabel}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Battlefield Crew / Saddle / Turn Face Up Controls */}
+                {canCrew && crewAb && (
+                  <button
+                    type="button"
+                    data-testid="crew-vehicle-btn"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'CREW_VEHICLE',
+                        playerId: instance.controllerId,
+                        vehicleId: instance.instanceId,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>Crew {crewAb.altParam ?? 1} (Tap creatures, becomes Artifact Creature)</span>
+                    <span className="font-mono text-[11px]">Power ≥ {crewAb.altParam ?? 1}</span>
+                  </button>
+                )}
+                {canSaddle && saddleAb && (
+                  <button
+                    type="button"
+                    data-testid="saddle-mount-btn"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'SADDLE_MOUNT',
+                        playerId: instance.controllerId,
+                        mountId: instance.instanceId,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>Saddle {saddleAb.altParam ?? 1} (Tap creatures)</span>
+                    <span className="font-mono text-[11px]">Power ≥ {saddleAb.altParam ?? 1}</span>
+                  </button>
+                )}
+                {canTurnFaceUp && (
+                  <button
+                    type="button"
+                    data-testid="turn-face-up-btn"
+                    onClick={() => {
+                      onDispatch({
+                        type: 'TURN_FACE_UP',
+                        playerId: instance.controllerId,
+                        instanceId: instance.instanceId,
+                      });
+                      onClose();
+                    }}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-violet-500 hover:bg-violet-400 text-slate-950 font-bold text-xs flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span>Turn Face Up ({card.name})</span>
+                    <span className="font-mono text-[11px]">
+                      {instance.faceDownTurnUpCost}
+                    </span>
+                  </button>
+                )}
+
+                {/* Saga Chapter Progress */}
+                {sagaChaptersOnCard.length > 0 && (
+                  <div className="p-2.5 rounded-lg bg-[#0d1119] border border-amber-500/30 space-y-1.5">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                      <span>Saga Chapters</span>
+                      <span className="font-mono tabular-nums text-slate-300">
+                        Lore {currentLoreCount} / {sagaChaptersOnCard[sagaChaptersOnCard.length - 1]}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {sagaChaptersOnCard.map((ch) => {
+                        const roman = ['', 'I', 'II', 'III', 'IV', 'V', 'VI'][ch] ?? String(ch);
+                        const isActive = currentLoreCount >= ch;
+                        const isCurrent = currentLoreCount === ch;
+                        return (
+                          <span
+                            key={ch}
+                            className={`px-2 py-0.5 rounded border text-[11px] font-mono font-bold ${
+                              isCurrent
+                                ? 'bg-amber-500 text-slate-950 border-amber-400'
+                                : isActive
+                                ? 'bg-amber-950/60 text-amber-200 border-amber-500/50'
+                                : 'bg-slate-900 text-slate-500 border-slate-800'
+                            }`}
+                          >
+                            {roman}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {/* Active Counters on Permanent (CR 122) */}
                 {isOnBattlefield && activeCounterEntries.length > 0 && (
@@ -300,14 +901,76 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
                   </div>
                 )}
 
+                {/* Exiled / Imprinted Cards Linked to This Permanent */}
+                {isOnBattlefield && instance && gameState && (() => {
+                  const linkedExiled = [
+                    ...gameState.players[0].exile,
+                    ...gameState.players[1].exile,
+                  ].filter((c) => c.exiledByInstanceId === instance.instanceId);
+                  if (linkedExiled.length === 0) return null;
+                  return (
+                    <div
+                      data-testid="linked-exiled-cards"
+                      className="p-2.5 rounded-lg bg-cyan-950/35 border border-cyan-500/40 space-y-2"
+                    >
+                      <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+                        <span>Exiled / Imprinted with {card.name}</span>
+                        <span className="font-mono tabular-nums text-cyan-200">
+                          {linkedExiled.length} card{linkedExiled.length === 1 ? '' : 's'}
+                        </span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {linkedExiled.map((exCard) => (
+                          <div
+                            key={exCard.instanceId}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#0c111a] border border-cyan-500/30"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-slate-100 truncate">
+                                {exCard.card.name}
+                                {exCard.isFaceDown ? ' (Face Down)' : ''}
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-400 truncate">
+                                {exCard.card.type}
+                                {exCard.card.manaCost ? ` · ${exCard.card.manaCost}` : ''}
+                              </div>
+                            </div>
+                            {onInspectCard && (
+                              <button
+                                type="button"
+                                data-testid={`inspect-linked-exile-${exCard.instanceId}`}
+                                onClick={() => onInspectCard(exCard)}
+                                className="min-h-[32px] px-2.5 py-1 rounded bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] whitespace-nowrap shrink-0"
+                              >
+                                Inspect
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* Battlefield Legal Activated / Mana / Loyalty Abilities */}
                 {availableBattlefieldAbilities.map(({ ability: ab }) => {
                   const addMana = ab.effects.find((e) => e.type === 'ADD_MANA');
+                  const effectiveManaOptions =
+                    addMana && addMana.type === 'ADD_MANA' && instance && gameState
+                      ? getEffectiveAddManaOptions(addMana, instance.instanceId, [
+                          gameState.players[0].exile,
+                          gameState.players[1].exile,
+                        ])
+                      : addMana && addMana.type === 'ADD_MANA'
+                      ? addMana.options
+                      : null;
+
                   if (
                     ab.kind === 'mana' &&
                     addMana &&
                     addMana.type === 'ADD_MANA' &&
-                    addMana.options.length > 1
+                    effectiveManaOptions &&
+                    effectiveManaOptions.length > 1
                   ) {
                     return (
                       <div
@@ -319,7 +982,7 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
                             ? `Sacrifice ${card.name} for Mana:`
                             : `Tap ${card.name} for Mana:`}
                         </span>
-                        {addMana.options.map((opt, idx) => (
+                        {effectiveManaOptions.map((opt, idx) => (
                           <button
                             key={idx}
                             type="button"
@@ -339,6 +1002,12 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
                         .replace(/^[+-−]?\d+\s*:\s*/, '')
                         .replace(/~/g, card.name)
                     : ab.rawText.replace(/~/g, card.name);
+                  const liveManaBadge =
+                    ab.kind === 'mana' &&
+                    effectiveManaOptions &&
+                    effectiveManaOptions.length === 1
+                      ? `Add ${effectiveManaOptions[0].map((c) => `{${c}}`).join('')}`
+                      : null;
 
                   return (
                     <button
@@ -369,13 +1038,27 @@ export const CardInspectorModal: React.FC<CardInspectorModalProps> = ({
                             : 'bg-slate-950/15'
                         }`}
                       >
-                        {isLoyaltyAb ? 'Activate' : 'Execute'}
+                        {isLoyaltyAb ? 'Activate' : liveManaBadge ?? 'Execute'}
                       </span>
                     </button>
                   );
                 })}
 
-                {!hasAnyExecutableOption && (
+                {unavailableGrantedAbilities.map(({ ability: ab, check }) => (
+                  <div
+                    key={ab.id}
+                    className="w-full px-3.5 py-2.5 rounded-lg bg-slate-900/80 border border-slate-800 text-slate-400 flex items-center justify-between gap-3"
+                  >
+                    <span className="text-xs leading-snug min-w-0">
+                      {ab.rawText.replace(/~/g, card.name)}
+                    </span>
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-400 shrink-0 whitespace-nowrap">
+                      {check.reason ?? 'Unavailable'}
+                    </span>
+                  </div>
+                ))}
+
+                {!hasAnyExecutableOption && unavailableGrantedAbilities.length === 0 && (
                   <div className="p-3 rounded-lg bg-[#0d1119] border border-slate-800 text-xs text-slate-400">
                     No legal actions currently available for {card.name} right now.
                   </div>

@@ -1,3 +1,4 @@
+import { cardHasSubtype, getEffectiveColors } from './abilities';
 import { AtomicCard, QuantityExpr } from './types';
 
 export type LibraryFilterKind =
@@ -30,6 +31,7 @@ export interface LibraryCardFilter {
   subtypes?: string[];
   basicOnly?: boolean;
   maxManaValue?: number;
+  exactManaCosts?: string[];
   label: string;
 }
 
@@ -45,7 +47,7 @@ export type LookTopRestDestination =
   | 'top_of_library'
   | 'exile';
 
-export type LibraryPickDestination = 'battlefield' | 'hand' | 'top_of_library';
+export type LibraryPickDestination = 'battlefield' | 'hand' | 'top_of_library' | 'graveyard';
 
 export interface ParsedLookTopEffect {
   type: 'LOOK_TOP_LIBRARY';
@@ -160,6 +162,13 @@ export function matchesLibraryFilter(
     return false;
   }
 
+  if (filter.exactManaCosts && filter.exactManaCosts.length > 0) {
+    const cardCost = (card.manaCost ?? '').trim().toUpperCase();
+    if (!filter.exactManaCosts.includes(cardCost)) {
+      return false;
+    }
+  }
+
   if (filter.basicOnly && !isBasicLandCard(card)) {
     return false;
   }
@@ -168,8 +177,8 @@ export function matchesLibraryFilter(
     case 'any':
       return true;
     case 'colorless':
-      // Per CR 105.2c / 202.2, cards with no colors (including lands, artifacts, devoid/Eldrazi) are colorless.
-      return !card.colors || card.colors.length === 0;
+      // Per CR 105.2c / 202.2 / 702.114 (Devoid), cards with no effective colors are colorless.
+      return getEffectiveColors(card).length === 0;
     case 'permanent':
       return card.types.some((t) => PERMANENT_TYPES.has(t));
     case 'nonland':
@@ -223,9 +232,8 @@ export function matchesLibraryFilter(
       return Boolean(
         filter.subtypes?.some(
           (sub) =>
-            card.subtypes?.some(
-              (cs) => cs.toLowerCase() === sub.toLowerCase()
-            ) || card.name.toLowerCase() === sub.toLowerCase()
+            cardHasSubtype(card, sub) ||
+            card.name.toLowerCase() === sub.toLowerCase()
         )
       );
     default:
@@ -282,8 +290,13 @@ const KNOWN_SUBTYPES = [
   'Mutant',
 ];
 
-function formatMaxMvSuffix(maxMv?: number): string {
-  return maxMv !== undefined ? ` (MV ≤ ${maxMv})` : '';
+function formatFilterSuffix(maxMv?: number, exactManaCosts?: string[]): string {
+  const parts: string[] = [];
+  if (maxMv !== undefined) parts.push(`MV ≤ ${maxMv}`);
+  if (exactManaCosts && exactManaCosts.length > 0) {
+    parts.push(`mana cost ${exactManaCosts.join(' or ')}`);
+  }
+  return parts.length > 0 ? ` (${parts.join(', ')})` : '';
 }
 
 export function parseLibraryFilterPhrase(phrase: string): LibraryCardFilter {
@@ -308,13 +321,29 @@ export function parseLibraryFilterPhrase(phrase: string): LibraryCardFilter {
     }
   }
 
+  let exactManaCosts: string[] | undefined;
+  const exactCostMatch = clean.match(
+    /\bwith\s+mana\s+cost\s+(\{[^}]+\}(?:\{[^}]+\})*(?:\s+or\s+\{[^}]+\}(?:\{[^}]+\})*)*)/i
+  );
+  if (exactCostMatch) {
+    exactManaCosts = exactCostMatch[1]
+      .split(/\s+or\s+/i)
+      .map((c) => c.trim().toUpperCase())
+      .filter(Boolean);
+  }
+
   const core = lower
-    .replace(/\s+with\s+(?:mana\s+value|converted\s+mana\s+cost).*$/i, '')
+    .replace(/\s+with\s+(?:mana\s+value|converted\s+mana\s+cost|mana\s+cost).*$/i, '')
+    .replace(/\s+cards?$/i, '')
     .trim();
-  const mvSuffix = formatMaxMvSuffix(maxManaValue);
+  const mvSuffix = formatFilterSuffix(maxManaValue, exactManaCosts);
+  const costFields = {
+    ...(maxManaValue !== undefined ? { maxManaValue } : {}),
+    ...(exactManaCosts && exactManaCosts.length > 0 ? { exactManaCosts } : {}),
+  };
 
   if (!core || core === 'card' || core === 'cards' || core === 'of them') {
-    return { kind: 'any', maxManaValue, label: `card${mvSuffix}` };
+    return { kind: 'any', ...costFields, label: `card${mvSuffix}` };
   }
 
   if (/\bcolorless\b/.test(core)) {
@@ -400,7 +429,7 @@ export function parseLibraryFilterPhrase(phrase: string): LibraryCardFilter {
     return {
       kind: k,
       cardTypes: k === 'custom_types' ? [t] : undefined,
-      maxManaValue,
+      ...costFields,
       label: `${t.toLowerCase()} card${mvSuffix}`,
     };
   }
@@ -507,7 +536,7 @@ export function parseLookTopBlock(
   if (sentences.length === 0) return null;
 
   const startIdx = sentences.findIndex((s) =>
-    /^(?:look\s+at|reveal)\s+the\s+top\s+(?:x|\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+cards?\s+of\s+your\s+library\b/i.test(
+    /^(?:you\s+may\s+)?(?:look\s+at|reveal)\s+the\s+top\s+(?:x|\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+cards?\s+of\s+your\s+library\b/i.test(
       s.trim()
     )
   );
@@ -515,7 +544,7 @@ export function parseLookTopBlock(
 
   const firstSentence = sentences[startIdx].trim();
   const leadMatch = firstSentence.match(
-    /^(look\s+at|reveal)\s+the\s+top\s+(x|\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+cards?\s+of\s+your\s+library(?:\s*,?\s*(.*))?$/i
+    /^(?:you\s+may\s+)?(look\s+at|reveal)\s+the\s+top\s+(x|\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+cards?\s+of\s+your\s+library(?:\s*,?\s*(.*))?$/i
   );
   if (!leadMatch) return null;
 

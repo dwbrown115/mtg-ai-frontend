@@ -15,6 +15,7 @@ import {
   upsertPersistedCustomCards,
 } from './localDeckStorage';
 import { AtomicCard } from './types';
+import { WOTC_ABILITY_CARDS } from './wotcAbilityCards';
 
 export type { PrebuiltDeck };
 export {
@@ -48,6 +49,14 @@ for (const libCard of LIBRARY_OPS_CARDS) {
   const key = libCard.name.trim().toLowerCase();
   if (!runtimeCardRegistry.has(key)) {
     runtimeCardRegistry.set(key, libCard);
+  }
+}
+
+// Register audited WotC ability showcase cards
+for (const wotcCard of WOTC_ABILITY_CARDS) {
+  const key = wotcCard.name.trim().toLowerCase();
+  if (!runtimeCardRegistry.has(key)) {
+    runtimeCardRegistry.set(key, wotcCard);
   }
 }
 
@@ -96,7 +105,7 @@ export function searchCards(query: string): AtomicCard[] {
   );
 }
 
-interface ScryfallCardPayload {
+export interface ScryfallCardPayload {
   name: string;
   mana_cost?: string;
   cmc?: number;
@@ -118,11 +127,12 @@ interface ScryfallCardPayload {
     power?: string;
     toughness?: string;
     loyalty?: string;
+    colors?: string[];
     image_uris?: { art_crop?: string };
   }>;
 }
 
-function scryfallPayloadToAtomicCard(scry: ScryfallCardPayload): AtomicCard {
+export function scryfallPayloadToAtomicCard(scry: ScryfallCardPayload): AtomicCard {
   const face = scry.card_faces?.[0];
   const typeLine = scry.type_line || face?.type_line || 'Artifact';
   const primaryFaceType = typeLine.split(' // ')[0].trim();
@@ -146,7 +156,7 @@ function scryfallPayloadToAtomicCard(scry: ScryfallCardPayload): AtomicCard {
     name: scry.name,
     manaCost: scry.mana_cost ?? face?.mana_cost,
     manaValue: scry.cmc ?? 0,
-    colors: scry.colors ?? [],
+    colors: scry.colors ?? face?.colors ?? [],
     colorIdentity: scry.color_identity ?? [],
     type: primaryFaceType,
     supertypes,

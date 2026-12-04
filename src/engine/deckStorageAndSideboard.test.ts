@@ -94,14 +94,14 @@ describe('Decklist & Sideboard Parsing', () => {
     assert.ok(raw.sideboard.some((e) => e.name === 'Thought-Knot Seer' && e.count === 2));
     assert.ok(raw.sideboard.some((e) => e.name === 'Warping Wail' && e.count === 1));
 
-    // Built-in Forest (5), Ancient Stirrings (4), and Malevolent Rumble (4) resolve natively in mainboard
+    // Built-in Forest (5), Ancient Stirrings (4), Malevolent Rumble (4), and Glaring Fleshraker (3) resolve natively in mainboard
     const parsed = parseDecklistText(MODERN_BROODSCALE_DECKLIST);
-    assert.equal(parsed.cards.length, 13);
-    assert.equal(parsed.mainboard.length, 13);
+    assert.equal(parsed.cards.length, 16);
+    assert.equal(parsed.mainboard.length, 16);
     assert.equal(parsed.sideboard.length, 0);
     assert.ok(
       parsed.cards.every((c) =>
-        ['Forest', 'Ancient Stirrings', 'Malevolent Rumble'].includes(c.name)
+        ['Forest', 'Ancient Stirrings', 'Malevolent Rumble', 'Glaring Fleshraker'].includes(c.name)
       )
     );
 
@@ -113,9 +113,9 @@ describe('Decklist & Sideboard Parsing', () => {
       1,
       'Combined missingNames should be deduplicated'
     );
-    assert.equal(parsed.mainMissingNames.length, 20);
+    assert.equal(parsed.mainMissingNames.length, 19);
     assert.equal(parsed.sideboardMissingNames.length, 11);
-    assert.equal(parsed.missingNames.length, 30);
+    assert.equal(parsed.missingNames.length, 29);
   });
 
   it('supports Arena set codes, foil markers, SB: prefixes, Companion, Maybeboard ignore, and inline format', () => {

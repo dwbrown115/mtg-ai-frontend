@@ -1,4 +1,9 @@
-import { extractKeywordsFromCounters, sumPtCounterModifiers } from './counters';
+import { cardHasSubtype, getEffectiveColors } from './abilities';
+import {
+  extractKeywordsFromCounters,
+  getCounterCount,
+  sumPtCounterModifiers,
+} from './counters';
 import {
   BoardCondition,
   BoardPermanentFilter,
@@ -342,6 +347,62 @@ export function parseBoardCondition(rawClause: string): BoardCondition | null {
     };
   }
 
+  // 3b. Ability-word turn & state conditions (Morbid, Raid, Revolt, Bloodthirst, Corrupted, Spell mastery, Coven, Celebration, Descend, Domain)
+  if (/^a\s+creature\s+died\s+this\s+turn$/i.test(clause)) {
+    return { kind: 'morbid' };
+  }
+  if (/^you\s+attacked(?:\s+with\s+a\s+creature)?\s+this\s+turn$/i.test(clause)) {
+    return { kind: 'raid' };
+  }
+  if (/^a\s+permanent\s+you\s+controlled\s+left\s+the\s+battlefield\s+this\s+turn$/i.test(clause)) {
+    return { kind: 'revolt' };
+  }
+  if (/^an?\s+opponent\s+(?:was\s+dealt\s+damage|lost\s+life)\s+this\s+turn$/i.test(clause)) {
+    return { kind: 'bloodthirst' };
+  }
+  if (/^an\s+opponent\s+has\s+three\s+or\s+more\s+poison\s+counters$/i.test(clause)) {
+    return { kind: 'corrupted' };
+  }
+  if (
+    /^there\s+are\s+two\s+or\s+more\s+instant\s+and\/or\s+sorcery\s+cards\s+in\s+your\s+graveyard$/i.test(
+      clause
+    )
+  ) {
+    return { kind: 'spell_mastery' };
+  }
+  if (
+    /^you\s+control\s+three\s+or\s+more\s+creatures\s+with\s+different\s+powers$/i.test(
+      clause
+    )
+  ) {
+    return { kind: 'coven' };
+  }
+  if (
+    /^two\s+or\s+more\s+nonland\s+permanents\s+entered(?:\s+the\s+battlefield)?\s+under\s+your\s+control\s+this\s+turn$/i.test(
+      clause
+    )
+  ) {
+    return { kind: 'celebration' };
+  }
+  const descendMatch = clause.match(
+    /^there\s+are\s+(four|eight|\d+)\s+or\s+more\s+permanent\s+cards\s+in\s+your\s+graveyard$/i
+  );
+  if (descendMatch) {
+    return {
+      kind: 'descend',
+      count: parseNumberToken(descendMatch[1], 4),
+    };
+  }
+  const domainMatch = clause.match(
+    /^there\s+are\s+(two|three|four|five|\d+)\s+or\s+more\s+basic\s+land\s+types\s+among\s+lands\s+you\s+control$/i
+  );
+  if (domainMatch) {
+    return {
+      kind: 'domain_gte',
+      count: parseNumberToken(domainMatch[1], 2),
+    };
+  }
+
   // 4. Opponent controls more lands than you
   if (/^an?\s+opponent\s+controls\s+more\s+lands\s+than\s+you$/i.test(clause)) {
     return { kind: 'opponent_more_lands' };
@@ -485,6 +546,14 @@ export function parseBoardCondition(rawClause: string): BoardCondition | null {
     if (subConds.length > 1) return { kind: 'or', conditions: subConds };
   }
 
+  // 12. Self tapped ("~ is tapped", "this creature is tapped", "it is tapped") and self no counters ("it had no counters on it")
+  if (/^(?:~|this\s+[a-z]+|it)\s+is\s+tapped$/i.test(clause)) {
+    return { kind: 'self_tapped' };
+  }
+  if (/^(?:~|this\s+[a-z]+|it)\s+(?:has|had)\s+no\s+counters\s+on\s+it$/i.test(clause)) {
+    return { kind: 'self_no_counters' };
+  }
+
   return null;
 }
 
@@ -526,22 +595,15 @@ function matchesPermanentFilter(
     if (!hasType) return false;
   }
   if (filter.subtype) {
-    const wantSub = filter.subtype.toLowerCase();
-    const hasSub =
-      (inst.card.subtypes ?? []).some((s) => s.toLowerCase() === wantSub) ||
-      // Fallback: check type line after em-dash in case subtypes array omitted it
-      (inst.card.type.includes('—') &&
-        inst.card.type
-          .split('—')[1]
-          .toLowerCase()
-          .split(/\s+/)
-          .includes(wantSub));
-    if (!hasSub) return false;
+    if (!cardHasSubtype(inst.card, filter.subtype, inst.tempKeywords)) {
+      return false;
+    }
   }
   if (filter.color) {
+    const effColors = getEffectiveColors(inst.card, inst.tempKeywords);
     if (filter.color === 'C') {
-      if ((inst.card.colors ?? []).length > 0) return false;
-    } else if (!(inst.card.colors ?? []).includes(filter.color)) {
+      if (effColors.length > 0) return false;
+    } else if (!effColors.includes(filter.color)) {
       return false;
     }
   }
@@ -679,6 +741,76 @@ export function evaluateBoardCondition(
     case 'opponent_count_gte': {
       // Standard 1v1 engine always has exactly 1 opponent
       return 1 >= condition.count;
+    }
+    case 'morbid':
+      return (state.turnTrackers?.creaturesDiedThisTurn ?? 0) > 0;
+    case 'raid':
+      return Boolean(state.turnTrackers?.attackedThisTurn[controllerId]);
+    case 'revolt':
+      return (state.turnTrackers?.permanentsLeftByPlayer[controllerId] ?? 0) > 0;
+    case 'bloodthirst':
+      return (state.turnTrackers?.damageDealtToPlayerThisTurn[opponentId] ?? 0) > 0;
+    case 'corrupted':
+      return getCounterCount(opp.counters, 'poison') >= 3;
+    case 'spell_mastery': {
+      const instSorc = self.graveyard.filter(
+        (c) =>
+          c.card.types.includes('Instant') || c.card.types.includes('Sorcery')
+      ).length;
+      return instSorc >= 2;
+    }
+    case 'coven': {
+      const powers = new Set<number>();
+      for (const perm of self.battlefield) {
+        if (perm.phasedOut || !perm.card.types.includes('Creature')) continue;
+        powers.add(getPowerFn ? getPowerFn(perm) : estimatePower(perm));
+      }
+      return powers.size >= 3;
+    }
+    case 'celebration':
+      return (state.turnTrackers?.nonlandEnteredThisTurn[controllerId] ?? 0) >= 2;
+    case 'descend': {
+      const permTypes = new Set([
+        'Creature',
+        'Artifact',
+        'Enchantment',
+        'Planeswalker',
+        'Land',
+        'Battle',
+      ]);
+      const count = self.graveyard.filter((c) =>
+        c.card.types.some((t) => permTypes.has(t))
+      ).length;
+      return count >= condition.count;
+    }
+    case 'domain_gte': {
+      const basics = ['Plains', 'Island', 'Swamp', 'Mountain', 'Forest'];
+      const found = new Set<string>();
+      for (const perm of self.battlefield) {
+        if (perm.phasedOut || !perm.card.types.includes('Land')) continue;
+        for (const b of basics) {
+          if (cardHasSubtype(perm.card, b)) found.add(b);
+        }
+      }
+      return found.size >= condition.count;
+    }
+    case 'self_tapped': {
+      if (!sourceInstanceId) return false;
+      const perm = [...self.battlefield, ...opp.battlefield].find(
+        (p) => p.instanceId === sourceInstanceId
+      );
+      return Boolean(perm?.tapped);
+    }
+    case 'self_no_counters': {
+      if (!sourceInstanceId) return true;
+      const perm = [
+        ...self.battlefield,
+        ...opp.battlefield,
+        ...self.graveyard,
+        ...opp.graveyard,
+      ].find((p) => p.instanceId === sourceInstanceId);
+      if (!perm) return true;
+      return Object.values(perm.counters ?? {}).every((n) => n <= 0);
     }
     default:
       return false;

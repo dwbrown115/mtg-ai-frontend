@@ -111,9 +111,12 @@ interface ActiveTargeting {
   requirements: TargetRequirement[];
   stepIndex: number;
   collectedIds: string[];
+  collectedGroups: string[][];
+  currentStepPicks?: string[];
   castMeta?: {
-    fromZone: 'hand' | 'graveyard';
+    fromZone: 'hand' | 'graveyard' | 'exile';
     modeIndex?: number;
+    modeIndices?: number[];
     xValue?: number;
     kicked?: boolean;
   };
@@ -122,7 +125,7 @@ interface ActiveTargeting {
 interface PendingCastConfig {
   playerId: 0 | 1;
   instance: CardInstance;
-  fromZone: 'hand' | 'graveyard';
+  fromZone: 'hand' | 'graveyard' | 'exile';
   playability: PlayabilityResult;
 }
 
@@ -1500,9 +1503,37 @@ export function App({
     const raw = getValidTargets(
       gameState,
       targeting.playerId,
-      currentRequirement
-    ).filter((id) => !targeting.collectedIds.includes(id));
-    return new Set(raw);
+      currentRequirement,
+      targeting.instance.instanceId,
+      targeting.instance.card,
+      targeting.castMeta?.xValue
+    );
+    // CR 115.3: Separate modes CAN target the same player/permanent; only disallow duplicates
+    // within the SAME multi-target step or within the SAME mode slot.
+    const usedInSameScope = new Set<string>();
+    for (const id of targeting.currentStepPicks ?? []) {
+      usedInSameScope.add(id);
+    }
+    if (currentRequirement.modeSlotIndex === undefined) {
+      for (const id of targeting.collectedIds) {
+        usedInSameScope.add(id);
+      }
+    } else {
+      for (let i = 0; i < targeting.stepIndex; i++) {
+        if (
+          targeting.requirements[i]?.modeSlotIndex ===
+          currentRequirement.modeSlotIndex
+        ) {
+          for (const id of targeting.collectedGroups[i] ?? []) {
+            usedInSameScope.add(id);
+          }
+        }
+      }
+    }
+    const isMultiStep = currentRequirement.maxTargets !== undefined;
+    return new Set(
+      raw.filter((id) => isMultiStep || !usedInSameScope.has(id))
+    );
   }, [gameState, targeting, currentRequirement]);
 
   const hasOpponentValidTarget = useMemo(() => {
@@ -1513,38 +1544,85 @@ export function App({
     );
   }, [targeting, validTargetSet, topPlayer.id, topPlayer.battlefield]);
 
+  const isTargetStepActionable = (
+    req: TargetRequirement,
+    playerId: 0 | 1,
+    inst: CardInstance,
+    xVal: number | undefined
+  ): boolean => {
+    if (req.maxTargets !== undefined) {
+      const maxAllowed = req.maxTargets === 'X' ? Math.max(0, xVal ?? 0) : req.maxTargets;
+      if (maxAllowed <= 0) return false;
+    }
+    return (
+      getValidTargets(
+        gameState,
+        playerId,
+        req,
+        inst.instanceId,
+        inst.card,
+        xVal
+      ).length > 0
+    );
+  };
+
   const finalizeOrAdvanceTargeting = (
     active: ActiveTargeting,
-    nextCollected: string[]
+    stepPickedIds: string[]
   ) => {
-    const nextIdx = active.stepIndex + 1;
-    if (nextIdx < active.requirements.length) {
+    const nextGroups = [...active.collectedGroups];
+    nextGroups[active.stepIndex] = stepPickedIds;
+
+    // Advance to next actionable target step, auto-filling [] for skipped optional/0-max steps
+    let nextIdx = active.stepIndex + 1;
+    while (nextIdx < active.requirements.length) {
       const nextReq = active.requirements[nextIdx];
-      const available = getValidTargets(
-        gameState,
-        active.playerId,
-        nextReq
-      ).filter((id) => !nextCollected.includes(id));
-      if (available.length > 0) {
+      if (
+        isTargetStepActionable(
+          nextReq,
+          active.playerId,
+          active.instance,
+          active.castMeta?.xValue
+        )
+      ) {
         setTargeting({
           ...active,
           stepIndex: nextIdx,
-          collectedIds: nextCollected,
+          collectedIds: nextGroups.flat(),
+          collectedGroups: nextGroups,
+          currentStepPicks: [],
         });
         return;
       }
+      nextGroups[nextIdx] = [];
+      nextIdx++;
     }
 
+    const flatCollected = nextGroups.flat();
+
     if (active.kind === 'spell') {
+      const modeIndices = active.castMeta?.modeIndices;
+      let modeTargetGroups: string[][] | undefined;
+      if (modeIndices && modeIndices.length > 0) {
+        modeTargetGroups = modeIndices.map(() => []);
+        for (let rIdx = 0; rIdx < active.requirements.length; rIdx++) {
+          const slotIdx = active.requirements[rIdx].modeSlotIndex;
+          if (slotIdx !== undefined && modeTargetGroups[slotIdx]) {
+            modeTargetGroups[slotIdx].push(...(nextGroups[rIdx] ?? []));
+          }
+        }
+      }
       dispatch({
         type: 'CAST_SPELL',
         playerId: active.playerId,
         instanceId: active.instance.instanceId,
         fromZone: active.castMeta?.fromZone ?? 'hand',
         modeIndex: active.castMeta?.modeIndex,
+        modeIndices,
+        modeTargetGroups,
         xValue: active.castMeta?.xValue,
         kicked: active.castMeta?.kicked,
-        targetIds: nextCollected,
+        targetIds: flatCollected,
       });
     } else if (active.abilityId) {
       dispatch({
@@ -1552,22 +1630,43 @@ export function App({
         playerId: active.playerId,
         instanceId: active.instance.instanceId,
         abilityId: active.abilityId,
-        targetIds: nextCollected,
+        targetIds: flatCollected,
       });
     }
     setTargeting(null);
   };
 
   const handleSelectTarget = (targetId: string) => {
-    if (!targeting || !validTargetSet.has(targetId)) return;
-    const nextCollected = [...targeting.collectedIds, targetId];
-    finalizeOrAdvanceTargeting(targeting, nextCollected);
+    if (!targeting || !currentRequirement || !validTargetSet.has(targetId)) return;
+    if (
+      currentRequirement.maxTargets !== undefined &&
+      currentRequirement.criteria.zone !== 'graveyard'
+    ) {
+      const maxAllowed =
+        currentRequirement.maxTargets === 'X'
+          ? Math.max(0, targeting.castMeta?.xValue ?? 0)
+          : currentRequirement.maxTargets;
+      const prevPicks = targeting.currentStepPicks ?? [];
+      if (prevPicks.includes(targetId)) {
+        setTargeting({
+          ...targeting,
+          currentStepPicks: prevPicks.filter((id) => id !== targetId),
+        });
+      } else if (prevPicks.length < maxAllowed) {
+        setTargeting({
+          ...targeting,
+          currentStepPicks: [...prevPicks, targetId],
+        });
+      }
+      return;
+    }
+    finalizeOrAdvanceTargeting(targeting, [targetId]);
   };
 
   const proceedWithCastChoice = (
     playerId: 0 | 1,
     inst: CardInstance,
-    fromZone: 'hand' | 'graveyard',
+    fromZone: 'hand' | 'graveyard' | 'exile',
     playability: PlayabilityResult,
     choice: CastConfigurationChoice
   ) => {
@@ -1585,14 +1684,41 @@ export function App({
       return;
     }
 
-    const reqs =
-      choice.modeIndex !== undefined && playability.modes
-        ? playability.modes.find((m) => m.index === choice.modeIndex)?.mode
-            .targets ?? []
-        : playability.targetRequirements;
+    const chosenModeIndices =
+      choice.modeIndices && choice.modeIndices.length > 0
+        ? choice.modeIndices
+        : choice.modeIndex !== undefined
+        ? [choice.modeIndex]
+        : undefined;
 
-    const firstViableIdx = reqs.findIndex(
-      (r) => getValidTargets(gameState, playerId, r).length > 0
+    let reqs: TargetRequirement[];
+    if (chosenModeIndices && playability.modes) {
+      reqs = [];
+      chosenModeIndices.forEach((mIdx, slotIdx) => {
+        const entry = playability.modes!.find((m) => m.index === mIdx);
+        if (!entry) return;
+        for (const tReq of entry.mode.targets) {
+          const prettyLabel =
+            choice.xValue !== undefined
+              ? tReq.label
+                  .replace(/\bmana value X or less\b/i, `mana value ${choice.xValue} or less`)
+                  .replace(/\bup to X\b/i, `up to ${choice.xValue}`)
+              : tReq.label;
+          reqs.push({
+            ...tReq,
+            label: prettyLabel,
+            modeSlotIndex: slotIdx,
+            modeLabel: entry.mode.label,
+          });
+        }
+      });
+    } else {
+      reqs = playability.targetRequirements;
+    }
+
+    const initialGroups: string[][] = reqs.map(() => []);
+    const firstViableIdx = reqs.findIndex((r) =>
+      isTargetStepActionable(r, playerId, inst, choice.xValue)
     );
 
     if (firstViableIdx >= 0) {
@@ -1603,9 +1729,12 @@ export function App({
         requirements: reqs,
         stepIndex: firstViableIdx,
         collectedIds: [],
+        collectedGroups: initialGroups,
+        currentStepPicks: [],
         castMeta: {
           fromZone,
-          modeIndex: choice.modeIndex,
+          modeIndex: chosenModeIndices?.[0] ?? choice.modeIndex,
+          modeIndices: chosenModeIndices,
           xValue: choice.xValue,
           kicked: choice.kicked,
         },
@@ -1618,7 +1747,9 @@ export function App({
       playerId,
       instanceId: inst.instanceId,
       fromZone,
-      modeIndex: choice.modeIndex,
+      modeIndex: chosenModeIndices?.[0] ?? choice.modeIndex,
+      modeIndices: chosenModeIndices,
+      modeTargetGroups: chosenModeIndices ? chosenModeIndices.map(() => []) : undefined,
       xValue: choice.xValue,
       kicked: choice.kicked,
     });
@@ -1627,7 +1758,7 @@ export function App({
   const initiateCardPlayOrOptions = (
     playerId: 0 | 1,
     inst: CardInstance,
-    fromZone: 'hand' | 'graveyard'
+    fromZone: 'hand' | 'graveyard' | 'exile'
   ) => {
     const check = canPlayCard(gameState, playerId, inst, fromZone);
     const cyc =
@@ -1674,6 +1805,8 @@ export function App({
       requirements: reqs,
       stepIndex: 0,
       collectedIds: [],
+      collectedGroups: reqs.map(() => []),
+      currentStepPicks: [],
     });
   };
 
@@ -1687,7 +1820,9 @@ export function App({
       gameState.phase === 'combat_attackers' &&
       !gameState.attackersDeclaredPaused &&
       perm.controllerId === gameState.activePlayerId &&
-      (perm.card.types.includes('Creature') || perm.isFaceDown)
+      (perm.card.types.includes('Creature') ||
+        perm.isFaceDown ||
+        perm.crewedUntilEndOfTurn)
     ) {
       if (canCreatureAttack(gameState, perm)) {
         dispatch({ type: 'TOGGLE_ATTACKER', instanceId: perm.instanceId });
@@ -1699,7 +1834,9 @@ export function App({
     if (gameState.phase === 'combat_blockers' && !gameState.blockersDeclaredPaused) {
       if (
         perm.controllerId === defendingId &&
-        (perm.card.types.includes('Creature') || perm.isFaceDown) &&
+        (perm.card.types.includes('Creature') ||
+          perm.isFaceDown ||
+          perm.crewedUntilEndOfTurn) &&
         !perm.tapped
       ) {
         const alreadyAssigned = Object.values(gameState.combat.blockers).some(
@@ -1906,7 +2043,9 @@ export function App({
   }
 
   const isCreaturePermanent = (c: CardInstance) =>
-    c.card.types.includes('Creature') || Boolean(c.isFaceDown);
+    c.card.types.includes('Creature') ||
+    Boolean(c.isFaceDown) ||
+    Boolean(c.crewedUntilEndOfTurn);
   const topLands = topPlayer.battlefield.filter((c) =>
     c.card.types.includes('Land')
   );
@@ -2481,7 +2620,9 @@ export function App({
         gameState.phase === 'combat_blockers' &&
         !gameState.blockersDeclaredPaused &&
         src.controllerId === defendingId &&
-        (src.card.types.includes('Creature') || src.isFaceDown) &&
+        (src.card.types.includes('Creature') ||
+          src.isFaceDown ||
+          src.crewedUntilEndOfTurn) &&
         !src.tapped &&
         gameState.combat.attackers.includes(perm.instanceId)
       ) {
@@ -2498,7 +2639,9 @@ export function App({
         src.controllerId === bottomPlayer.id &&
         src.card.subtypes?.includes('Equipment') &&
         perm.controllerId === bottomPlayer.id &&
-        (perm.card.types.includes('Creature') || perm.isFaceDown)
+        (perm.card.types.includes('Creature') ||
+          perm.isFaceDown ||
+          perm.crewedUntilEndOfTurn)
       ) {
         const equipAb = src.parsedAbilities.find(
           (a) =>
@@ -3147,18 +3290,63 @@ export function App({
 
         {/* Targeting Banner or Blocker Prompt or Stack / Priority Items */}
         {targeting && currentRequirement ? (
-          <div className="flex items-center gap-2 px-2.5 py-0.5 rounded-lg bg-rose-950/90 border border-rose-500/70 text-[11px] sm:text-xs text-rose-100 w-full sm:w-auto justify-between">
+          <div
+            data-testid="targeting-banner"
+            className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-rose-950/90 border border-rose-500/70 text-[11px] sm:text-xs text-rose-100 w-full sm:w-auto justify-between flex-wrap"
+          >
             <span className="truncate">
-              <strong>{targeting.instance.card.name}:</strong>{' '}
+              <strong>{targeting.instance.card.name}</strong>
+              {targeting.requirements.length > 1 && (
+                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 font-mono text-[10px] text-amber-200">
+                  Target {targeting.stepIndex + 1}/{targeting.requirements.length}
+                  {targeting.requirements.length - targeting.stepIndex - 1 > 0
+                    ? ` · ${targeting.requirements.length - targeting.stepIndex - 1} left`
+                    : ' · Final'}
+                </span>
+              )}
+              {': '}
               {currentRequirement.label}
+              {currentRequirement.modeLabel && (
+                <span className="ml-1.5 text-rose-200/80 hidden sm:inline">
+                  ({currentRequirement.modeLabel.slice(0, 44)}
+                  {currentRequirement.modeLabel.length > 44 ? '…' : ''})
+                </span>
+              )}
             </span>
-            <button
-              type="button"
-              onClick={() => setTargeting(null)}
-              className="min-h-[28px] px-2.5 py-0.5 rounded bg-rose-800 hover:bg-rose-700 text-white font-semibold shrink-0"
-            >
-              Cancel
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {currentRequirement.maxTargets !== undefined &&
+                currentRequirement.criteria.zone !== 'graveyard' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      finalizeOrAdvanceTargeting(
+                        targeting,
+                        targeting.currentStepPicks ?? []
+                      )
+                    }
+                    className="min-h-[28px] px-2.5 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold"
+                  >
+                    Confirm ({(targeting.currentStepPicks ?? []).length})
+                  </button>
+                )}
+              {currentRequirement.optional &&
+                currentRequirement.maxTargets === undefined && (
+                  <button
+                    type="button"
+                    onClick={() => finalizeOrAdvanceTargeting(targeting, [])}
+                    className="min-h-[28px] px-2.5 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-100 font-semibold"
+                  >
+                    Skip
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={() => setTargeting(null)}
+                className="min-h-[28px] px-2.5 py-0.5 rounded bg-rose-800 hover:bg-rose-700 text-white font-semibold"
+              >
+                Cancel
+              </button>
+            </div>
           </div>
         ) : selectedBlockerId ? (
           <div className="flex items-center gap-2 px-2.5 py-0.5 rounded-lg bg-sky-950/90 border border-sky-500/70 text-[11px] sm:text-xs text-sky-100 w-full sm:w-auto justify-between">
@@ -3570,6 +3758,7 @@ export function App({
             </button>
             <button
               type="button"
+              data-testid="dock-exile-btn"
               onClick={() =>
                 setZoneModal({ playerId: bottomPlayer.id, zone: 'exile' })
               }
@@ -3587,7 +3776,11 @@ export function App({
                   setDraggedCard(null);
                 }
               }}
-              className="hidden lg:inline-flex items-center min-h-[30px] px-2 py-0.5 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 font-mono text-[11px] text-slate-200 tabular-nums whitespace-nowrap shrink-0"
+              className={`inline-flex items-center min-h-[30px] px-2 py-0.5 rounded-md border font-mono text-[11px] tabular-nums whitespace-nowrap shrink-0 transition-colors ${
+                bottomPlayer.exile.length > 0
+                  ? 'bg-cyan-950/75 hover:bg-cyan-900/80 border-cyan-500/60 text-cyan-200'
+                  : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
+              }`}
             >
               Exile {bottomPlayer.exile.length}
             </button>
@@ -4246,7 +4439,16 @@ export function App({
             controllerId={targeting.playerId}
             sourceName={targeting.instance.card.name}
             requirement={currentRequirement}
+            xValue={targeting.castMeta?.xValue}
+            stepBadge={
+              targeting.requirements.length > 1
+                ? `Target ${targeting.stepIndex + 1} of ${targeting.requirements.length}`
+                : undefined
+            }
             onSelectTarget={handleSelectTarget}
+            onConfirmMultiTargets={(picked) =>
+              finalizeOrAdvanceTargeting(targeting, picked)
+            }
             onCancel={() => setTargeting(null)}
           />
         )}
@@ -4274,10 +4476,27 @@ export function App({
                 requirements: reqs,
                 stepIndex: 0,
                 collectedIds: [],
+                collectedGroups: reqs.map(() => []),
+                currentStepPicks: [],
               });
             }}
             onInitiateCastFromInspector={(inst, fromZone) =>
               initiateCardPlayOrOptions(inst.ownerId, inst, fromZone)
+            }
+            onInspectCard={(inst) =>
+              setInspected({ card: inst.card, instance: inst })
+            }
+            returnToZoneLabel={
+              inspected.instance?.zone === 'exile' ? 'Back to Exile' : undefined
+            }
+            onReturnToZone={
+              inspected.instance?.zone === 'exile'
+                ? () => {
+                    const pid = inspected.instance!.ownerId;
+                    setInspected(null);
+                    setZoneModal({ playerId: pid, zone: 'exile' });
+                  }
+                : undefined
             }
           />
         </Suspense>

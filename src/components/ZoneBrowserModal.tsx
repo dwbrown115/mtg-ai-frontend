@@ -444,6 +444,8 @@ export const ZoneBrowserModal: React.FC<ZoneBrowserModalProps> = ({
                 ? 'Look at top cards and move any to hand, board, graveyard, or bottom of library.'
                 : zone === 'sideboard'
                 ? 'Outside-the-game sideboard pool — inspect, fetch via wish effects, or open the sideboard editor.'
+                : zone === 'exile'
+                ? 'Click any exiled card or Inspect to view full oracle text, linked permanents, or cast foretold/plotted spells.'
                 : 'Tap any card to inspect, cast with Flashback, or move between zones.'}
             </p>
           </div>
@@ -513,15 +515,60 @@ export const ZoneBrowserModal: React.FC<ZoneBrowserModalProps> = ({
                   zone === 'graveyard'
                     ? canPlayCard(gameState, playerId, inst, 'graveyard')
                     : null;
+                const exileSource =
+                  zone === 'exile' && inst.exiledByInstanceId
+                    ? [
+                        ...gameState.players[0].battlefield,
+                        ...gameState.players[1].battlefield,
+                        ...gameState.players[0].graveyard,
+                        ...gameState.players[1].graveyard,
+                        ...gameState.players[0].exile,
+                        ...gameState.players[1].exile,
+                      ].find((b) => b.instanceId === inst.exiledByInstanceId)
+                    : undefined;
                 return (
                   <div
                     key={inst.instanceId}
+                    data-testid={`zone-card-${inst.instanceId}`}
                     className="flex flex-col items-center gap-1.5"
                   >
                     {zone === 'library' && libraryReveal === 'top_n' && (
                       <span className="text-[11px] font-mono text-amber-300 tabular-nums">
                         #{idx + 1} {idx === 0 ? '(Top)' : ''}
                       </span>
+                    )}
+                    {zone === 'exile' && (
+                      <div className="flex flex-wrap items-center justify-center gap-1 max-w-[160px]">
+                        {exileSource && (
+                          <span
+                            data-testid={`exiled-with-badge-${inst.instanceId}`}
+                            className="px-1.5 py-0.5 rounded bg-cyan-950/90 border border-cyan-500/50 text-[10px] font-mono text-cyan-200 truncate max-w-full"
+                            title={`Exiled with ${exileSource.card.name}`}
+                          >
+                            Exiled with {exileSource.card.name}
+                          </span>
+                        )}
+                        {inst.isFaceDown && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-600 text-[10px] font-mono text-slate-300">
+                            Face Down
+                          </span>
+                        )}
+                        {inst.suspended && (
+                          <span className="px-1.5 py-0.5 rounded bg-sky-950/90 border border-sky-500/50 text-[10px] font-mono text-sky-200">
+                            Suspended ({inst.counters?.time ?? 0})
+                          </span>
+                        )}
+                        {inst.foretoldTurn !== undefined && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/50 text-[10px] font-mono text-amber-200">
+                            Foretold
+                          </span>
+                        )}
+                        {inst.plottedTurn !== undefined && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/50 text-[10px] font-mono text-emerald-200">
+                            Plotted
+                          </span>
+                        )}
+                      </div>
                     )}
                     <CardView
                       card={inst.card}
@@ -530,8 +577,17 @@ export const ZoneBrowserModal: React.FC<ZoneBrowserModalProps> = ({
                       variant="hand"
                       playable={Boolean(fbCheck?.playable)}
                       onClick={() => onInspectCard(inst)}
+                      onInspect={() => onInspectCard(inst)}
                     />
                     <div className="flex flex-wrap items-center justify-center gap-1">
+                      <button
+                        type="button"
+                        data-testid={`zone-inspect-${inst.instanceId}`}
+                        onClick={() => onInspectCard(inst)}
+                        className="min-h-[32px] px-2.5 py-1 rounded bg-cyan-900/80 hover:bg-cyan-800 border border-cyan-500/50 text-[11px] font-semibold text-cyan-100 whitespace-nowrap"
+                      >
+                        Inspect
+                      </button>
                       {zone === 'graveyard' &&
                         fbCheck?.playable &&
                         onCastFromGraveyard && (

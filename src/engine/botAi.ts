@@ -245,6 +245,15 @@ function buildAiCastAction(
   const kicked = Boolean(check.canAffordKicker);
 
   if (check.modes && check.modes.length > 0) {
+    const minModes = check.modalConfig?.countIsX
+      ? Math.min(check.modes.length, xValue ?? 0)
+      : check.modalConfig?.minModes ?? 1;
+    const allowRepeat = Boolean(check.modalConfig?.allowRepeatModes);
+    const needed = Math.max(1, minModes);
+    const chosenIndices: number[] = [];
+    const chosenGroups: string[][] = [];
+    const legalCandidates: Array<{ index: number; targets: string[] }> = [];
+
     for (const m of check.modes) {
       if (!m.legal) continue;
       const targets = pickAllTargetsForAi(
@@ -255,17 +264,33 @@ function buildAiCastAction(
         m.mode.targets
       );
       if (targets !== null) {
-        return {
-          type: 'CAST_SPELL',
-          playerId: botId,
-          instanceId: candidate.instanceId,
-          fromZone,
-          modeIndex: m.index,
-          targetIds: targets,
-          xValue,
-          kicked,
-        };
+        legalCandidates.push({ index: m.index, targets });
       }
+    }
+
+    for (const c of legalCandidates) {
+      if (chosenIndices.length >= needed) break;
+      chosenIndices.push(c.index);
+      chosenGroups.push(c.targets);
+    }
+    while (allowRepeat && legalCandidates.length > 0 && chosenIndices.length < needed) {
+      chosenIndices.push(legalCandidates[0].index);
+      chosenGroups.push(legalCandidates[0].targets);
+    }
+
+    if (chosenIndices.length >= minModes && chosenIndices.length > 0) {
+      return {
+        type: 'CAST_SPELL',
+        playerId: botId,
+        instanceId: candidate.instanceId,
+        fromZone,
+        modeIndex: chosenIndices[0],
+        modeIndices: chosenIndices,
+        modeTargetGroups: chosenGroups,
+        targetIds: chosenGroups.flat(),
+        xValue,
+        kicked,
+      };
     }
     return null;
   }

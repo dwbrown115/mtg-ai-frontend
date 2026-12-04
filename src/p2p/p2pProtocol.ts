@@ -480,6 +480,13 @@ export function validatePeerAction(
     case 'CAST_SPELL':
     case 'ACTIVATE_ABILITY':
     case 'CYCLE_CARD':
+    case 'SUSPEND_CARD':
+    case 'FORETELL_CARD':
+    case 'PLOT_CARD':
+    case 'UNEARTH_CARD':
+    case 'TURN_FACE_UP':
+    case 'CREW_VEHICLE':
+    case 'SADDLE_MOUNT':
     case 'REVEAL_CARD':
     case 'REVEAL_HAND':
     case 'CONCEDE':

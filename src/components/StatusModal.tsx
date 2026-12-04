@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { findCardAnywhere } from '../engine/gameEngine';
+import { canCastOrActivateCost } from '../engine/mana';
 import { MatchSeriesState } from '../engine/matchSeries';
 import { GameAction, GameState, PendingChoice } from '../engine/types';
 import { CardView } from './CardView';
@@ -726,12 +727,352 @@ export const PendingChoiceModal: React.FC<{
     );
   }
 
+  if (choice.kind === 'ward_pay') {
+    const player = gameState.players[choice.playerId];
+    const wardKind = choice.wardKind ?? 'mana';
+    const requiredDiscard = Math.min(choice.wardDiscardCount ?? 1, cards.length);
+    const canPayWard =
+      wardKind === 'mana'
+        ? canCastOrActivateCost(choice.wardManaCost, player)
+        : wardKind === 'life'
+        ? player.life >= (choice.wardLifeAmount ?? 1)
+        : cards.length >= (choice.wardDiscardCount ?? 1) &&
+          selectedIds.length === requiredDiscard;
+
+    const toggleDiscard = (id: string) => {
+      setSelectedIds((prev) => {
+        if (prev.includes(id)) return prev.filter((x) => x !== id);
+        if (requiredDiscard > 0 && prev.length >= requiredDiscard) {
+          return [...prev.slice(1), id];
+        }
+        return [...prev, id];
+      });
+    };
+
+    const wardCostText =
+      wardKind === 'mana'
+        ? choice.wardManaCost ?? '{2}'
+        : wardKind === 'life'
+        ? `Pay ${choice.wardLifeAmount ?? 2} life`
+        : `Discard ${choice.wardDiscardCount ?? 1} card(s)`;
+
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={choice.prompt}
+        data-testid="ward-pay-modal"
+        className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 p-0 sm:p-4"
+      >
+        <div className="w-full sm:max-w-xl max-h-[88dvh] rounded-t-2xl sm:rounded-xl bg-[#131824] border-t sm:border border-cyan-500/60 shadow-2xl p-4 sm:p-5 flex flex-col gap-4 overflow-hidden">
+          <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3 shrink-0">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <h2 className="font-display text-lg font-bold text-slate-100">
+                  Ward Trigger — {choice.sourceName ?? 'Protected Permanent'}
+                </h2>
+                <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/50 font-mono text-[10px] font-bold uppercase text-cyan-200">
+                  {wardCostText}
+                </span>
+              </div>
+              <p className="text-xs text-slate-300">{choice.prompt}</p>
+            </div>
+          </div>
+
+          {wardKind === 'discard' && (
+            <div className="flex-1 min-h-0 overflow-y-auto py-1">
+              <div className="mb-2 text-[11px] font-mono text-amber-300">
+                Select {requiredDiscard} card(s) to discard ({selectedIds.length} / {requiredDiscard}):
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                {cards.map((inst) => {
+                  const isChosen = selectedIds.includes(inst.instanceId);
+                  return (
+                    <div
+                      key={inst.instanceId}
+                      className="flex flex-col items-center gap-1"
+                    >
+                      <CardView
+                        card={inst.card}
+                        instance={inst}
+                        gameState={gameState}
+                        variant="hand"
+                        density="compact"
+                        isSelected={isChosen}
+                        onClick={() => toggleDiscard(inst.instanceId)}
+                      />
+                      <span
+                        className={`text-[11px] font-mono ${
+                          isChosen ? 'text-amber-300 font-bold' : 'text-slate-400'
+                        }`}
+                      >
+                        {isChosen ? 'Discard for Ward' : 'Keep'}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-800 pt-3 shrink-0">
+            <button
+              type="button"
+              data-testid="ward-decline-btn"
+              onClick={() =>
+                onDispatch({
+                  type: 'RESOLVE_PENDING_CHOICE',
+                  payWard: false,
+                })
+              }
+              className="min-h-[40px] px-4 py-2 rounded-lg bg-rose-950/80 hover:bg-rose-900 border border-rose-500/60 text-rose-100 font-semibold text-xs whitespace-nowrap"
+            >
+              Decline (Counter Spell/Ability)
+            </button>
+            <button
+              type="button"
+              data-testid="ward-pay-btn"
+              disabled={!canPayWard}
+              onClick={() =>
+                onDispatch({
+                  type: 'RESOLVE_PENDING_CHOICE',
+                  payWard: true,
+                  discardIds: wardKind === 'discard' ? selectedIds : undefined,
+                })
+              }
+              className="min-h-[40px] px-5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-bold text-xs whitespace-nowrap"
+            >
+              Pay Ward ({wardCostText})
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (
+    choice.kind === 'riot_choice' ||
+    choice.kind === 'fabricate_choice' ||
+    choice.kind === 'discover_choice'
+  ) {
+    const primaryCard = cards[0];
+    const [label0, label1] =
+      choice.optionLabels ??
+      (choice.kind === 'riot_choice'
+        ? ['Enter with +1/+1 counter', 'Gain Haste']
+        : choice.kind === 'fabricate_choice'
+        ? [`Put ${choice.count} +1/+1 counter(s)`, `Create ${choice.count} 1/1 Servo token(s)`]
+        : ['Cast without paying mana cost', 'Put into Hand']);
+    const title =
+      choice.kind === 'riot_choice'
+        ? `Riot — ${choice.sourceName ?? primaryCard?.card.name ?? 'Creature'}`
+        : choice.kind === 'fabricate_choice'
+        ? `Fabricate ${choice.count} — ${choice.sourceName ?? primaryCard?.card.name ?? 'Creature'}`
+        : `Discover — ${primaryCard?.card.name ?? choice.sourceName ?? 'Card'}`;
+
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={choice.prompt}
+        data-testid="binary-choice-modal"
+        className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 p-0 sm:p-4"
+      >
+        <div className="w-full sm:max-w-md rounded-t-2xl sm:rounded-xl bg-[#131824] border-t sm:border border-amber-500/50 shadow-2xl p-5 flex flex-col items-center gap-4 text-center">
+          <div className="space-y-1">
+            <h2 className="font-display text-lg font-bold text-slate-100">
+              {title}
+            </h2>
+            <p className="text-xs text-slate-300">{choice.prompt}</p>
+          </div>
+
+          {primaryCard && (
+            <CardView
+              card={primaryCard.card}
+              instance={primaryCard}
+              gameState={gameState}
+              variant="hand"
+            />
+          )}
+
+          <div className="w-full flex flex-col gap-2 pt-1">
+            <button
+              type="button"
+              data-testid="binary-choice-opt-0"
+              onClick={() =>
+                onDispatch({
+                  type: 'RESOLVE_PENDING_CHOICE',
+                  choiceIndex: 0,
+                })
+              }
+              className="w-full min-h-[42px] px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition-colors"
+            >
+              {label0}
+            </button>
+            <button
+              type="button"
+              data-testid="binary-choice-opt-1"
+              onClick={() =>
+                onDispatch({
+                  type: 'RESOLVE_PENDING_CHOICE',
+                  choiceIndex: 1,
+                })
+              }
+              className="w-full min-h-[42px] px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-100 font-semibold text-xs transition-colors"
+            >
+              {label1}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (choice.kind === 'exile_from_hand') {
+    const eligibleSet = new Set(choice.eligibleCardIds ?? choice.cardIds);
+    const maxPick = Math.min(choice.count, eligibleSet.size);
+    const remaining = Math.max(0, maxPick - selectedIds.length);
+    const canConfirmExile = choice.optional
+      ? selectedIds.length > 0 && selectedIds.length <= maxPick
+      : selectedIds.length === maxPick;
+
+    const toggleExileId = (id: string) => {
+      if (!eligibleSet.has(id)) return;
+      setSelectedIds((prev) => {
+        if (prev.includes(id)) return prev.filter((x) => x !== id);
+        if (maxPick > 0 && prev.length >= maxPick) {
+          return [...prev.slice(1), id];
+        }
+        return [...prev, id];
+      });
+    };
+
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={choice.prompt}
+        data-testid="exile-from-hand-modal"
+        className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4"
+      >
+        <div className="w-full sm:max-w-3xl max-h-[88dvh] rounded-t-2xl sm:rounded-xl bg-[#131824] border-t sm:border border-cyan-500/50 shadow-2xl p-4 sm:p-5 flex flex-col gap-3.5 overflow-hidden">
+          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-800 pb-3 shrink-0">
+            <div className="min-w-0 space-y-1">
+              <h2 className="font-display text-lg font-bold text-slate-100">
+                {choice.sourceName
+                  ? `${choice.sourceName} — Exile from Hand`
+                  : 'Exile from Hand'}
+              </h2>
+              <p className="text-xs text-slate-300">{choice.prompt}</p>
+              {choice.filterLabel && (
+                <div className="text-[11px] font-mono text-cyan-300">
+                  Requirement: {choice.filterLabel}
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span
+                data-testid="exile-from-hand-counter"
+                className="px-2.5 py-1 rounded bg-slate-900 border border-slate-700 font-mono text-xs text-amber-300 tabular-nums"
+              >
+                {selectedIds.length} / {maxPick} chosen
+                {!choice.optional && remaining > 0 ? ` · ${remaining} left` : ''}
+                {choice.optional ? ' · Optional' : ''}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex-1 min-h-0 overflow-y-auto py-1">
+            <div className="flex flex-wrap items-center justify-center gap-3 sm:gap-4">
+              {cards.map((inst) => {
+                const isEligible = eligibleSet.has(inst.instanceId);
+                const isChosen = selectedIds.includes(inst.instanceId);
+                return (
+                  <div
+                    key={inst.instanceId}
+                    data-testid={`exile-hand-option-${inst.instanceId}`}
+                    data-eligible={isEligible ? 'true' : 'false'}
+                    data-selected={isChosen ? 'true' : 'false'}
+                    className={`flex flex-col items-center gap-1.5 transition-opacity ${
+                      isEligible ? 'opacity-100' : 'opacity-40 pointer-events-none'
+                    }`}
+                  >
+                    <CardView
+                      card={inst.card}
+                      instance={inst}
+                      gameState={gameState}
+                      variant="hand"
+                      isSelected={isChosen}
+                      playable={isEligible && !isChosen}
+                      onClick={() => toggleExileId(inst.instanceId)}
+                    />
+                    <span
+                      className={`text-xs font-mono ${
+                        isChosen
+                          ? 'text-amber-300 font-bold'
+                          : isEligible
+                          ? 'text-cyan-300'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      {isChosen
+                        ? choice.faceDown
+                          ? 'Exile Face Down'
+                          : 'Will Exile'
+                        : isEligible
+                        ? 'Eligible — Click to Select'
+                        : 'Does Not Match'}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-800 pt-3 shrink-0">
+            {choice.optional && (
+              <button
+                type="button"
+                data-testid="exile-from-hand-decline-btn"
+                onClick={() =>
+                  onDispatch({
+                    type: 'RESOLVE_PENDING_CHOICE',
+                    exileIds: [],
+                  })
+                }
+                className="min-h-[40px] px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 font-semibold text-xs whitespace-nowrap"
+              >
+                Decline (Exile None)
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="exile-from-hand-confirm-btn"
+              disabled={!canConfirmExile}
+              onClick={() =>
+                onDispatch({
+                  type: 'RESOLVE_PENDING_CHOICE',
+                  exileIds: selectedIds,
+                })
+              }
+              className="min-h-[40px] px-5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-bold text-xs whitespace-nowrap"
+            >
+              Confirm Exile ({selectedIds.length})
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const requiredCount = Math.min(choice.count, cards.length);
+  const isFlexibleCountChoice =
+    choice.kind === 'scry' || choice.kind === 'surveil';
 
   const toggleId = (id: string) => {
     setSelectedIds((prev) => {
       if (prev.includes(id)) return prev.filter((x) => x !== id);
-      if (choice.kind !== 'scry' && requiredCount > 0 && prev.length >= requiredCount) {
+      if (!isFlexibleCountChoice && requiredCount > 0 && prev.length >= requiredCount) {
         return [...prev.slice(1), id];
       }
       return [...prev, id];
@@ -739,22 +1080,34 @@ export const PendingChoiceModal: React.FC<{
   };
 
   const canConfirm =
-    choice.kind === 'scry' || selectedIds.length === requiredCount;
+    isFlexibleCountChoice || selectedIds.length === requiredCount;
 
   const modalTitle =
     choice.kind === 'scry'
       ? `Scry ${choice.count}`
+      : choice.kind === 'surveil'
+      ? `Surveil ${choice.count}`
+      : choice.kind === 'annihilator_sacrifice'
+      ? `Annihilator ${choice.count} — Sacrifice ${requiredCount}`
       : choice.kind === 'mulligan_bottom'
       ? `London Mulligan — Bottom ${requiredCount}`
       : choice.isCleanup
       ? 'Cleanup Step — Discard to 7'
       : 'Discard Choice';
 
+  const modalTestId =
+    choice.kind === 'surveil'
+      ? 'surveil-modal'
+      : choice.kind === 'annihilator_sacrifice'
+      ? 'annihilator-modal'
+      : undefined;
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label={choice.prompt}
+      data-testid={modalTestId}
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4"
     >
       <div className="w-full sm:max-w-3xl max-h-[88dvh] rounded-t-2xl sm:rounded-xl bg-[#131824] border-t sm:border border-amber-500/50 shadow-2xl p-4 sm:p-5 flex flex-col gap-3.5 overflow-hidden">
@@ -765,7 +1118,7 @@ export const PendingChoiceModal: React.FC<{
             </h2>
             <p className="text-xs text-slate-300">{choice.prompt}</p>
           </div>
-          {choice.kind !== 'scry' && (
+          {!isFlexibleCountChoice && (
             <span className="px-2.5 py-1 rounded bg-slate-900 border border-slate-700 font-mono text-xs text-amber-300 tabular-nums shrink-0">
               {selectedIds.length} / {requiredCount}
             </span>
@@ -798,6 +1151,14 @@ export const PendingChoiceModal: React.FC<{
                       ? isChosen
                         ? 'Bottom of Library'
                         : 'Keep on Top'
+                      : choice.kind === 'surveil'
+                      ? isChosen
+                        ? 'Put in Graveyard'
+                        : 'Keep on Top'
+                      : choice.kind === 'annihilator_sacrifice'
+                      ? isChosen
+                        ? 'Sacrifice'
+                        : 'Keep'
                       : choice.kind === 'mulligan_bottom'
                       ? isChosen
                         ? 'Bottom of Library'
@@ -821,6 +1182,16 @@ export const PendingChoiceModal: React.FC<{
                 onDispatch({
                   type: 'RESOLVE_PENDING_CHOICE',
                   bottomIds: selectedIds,
+                });
+              } else if (choice.kind === 'surveil') {
+                onDispatch({
+                  type: 'RESOLVE_PENDING_CHOICE',
+                  graveyardIds: selectedIds,
+                });
+              } else if (choice.kind === 'annihilator_sacrifice') {
+                onDispatch({
+                  type: 'RESOLVE_PENDING_CHOICE',
+                  sacrificeIds: selectedIds,
                 });
               } else {
                 onDispatch({
